@@ -122,7 +122,6 @@
 #define MAX_FILE_NAME_LEN       256
 #define MINIMUM_INFO_LENGTH     (SIZE_OF_EFI_FILE_INFO + MAX_FILE_NAME_LEN * sizeof(CHAR16))
 #define MINIMUM_FS_INFO_LENGTH  (SIZE_OF_EFI_FILE_SYSTEM_INFO + MAX_FILE_NAME_LEN * sizeof(CHAR16))
-#define IS_ROOT(File)           (File == File->FileSystem->RootFile)
 
 /* Logging */
 #define FS_LOGLEVEL_NONE        0
@@ -156,24 +155,26 @@ extern Print_t PrintExtra;
 
 /* Forward declaration */
 struct _EFI_FS;
+struct _EFI_DIR_BATCH;
 
 /* A file instance */
 typedef struct _EFI_GRUB_FILE {
 	EFI_FILE               EfiFile;
 	BOOLEAN                IsDir;
-	INT64                  DirIndex;
+	BOOLEAN                IsRoot;
+	UINT64                 DirIndex;
+	struct _EFI_DIR_BATCH *DirBatch;
 	INT64                  Mtime;
 	CHAR8                 *path;
 	CHAR8                 *basename;
-	INTN                   RefCount;
 	VOID                  *GrubFile;
 	struct _EFI_FS        *FileSystem;
 } EFI_GRUB_FILE;
 
 /* A file system instance */
 typedef struct _EFI_FS {
-	LIST_ENTRY                      *Flink;
-	LIST_ENTRY                      *Blink;
+	LIST_ENTRY                      Link;
+	EFI_HANDLE                      Controller;
 	EFI_SIMPLE_FILE_SYSTEM_PROTOCOL FileIoInterface;
 	EFI_BLOCK_IO_PROTOCOL           *BlockIo;
 	EFI_BLOCK_IO2_PROTOCOL          *BlockIo2;
@@ -182,18 +183,17 @@ typedef struct _EFI_FS {
 	EFI_DISK_IO_PROTOCOL            *DiskIo;
 	EFI_DISK_IO2_PROTOCOL           *DiskIo2;
 	EFI_DISK_IO2_TOKEN              DiskIo2Token;
-	EFI_GRUB_FILE                   *RootFile;
+	UINTN                           OpenFiles;
+	BOOLEAN                         Stopping;
 	VOID                            *GrubDevice;
 } EFI_FS;
 
-/* Mirrors a similar construct from GRUB, while EFI-zing it */
-typedef struct _GRUB_DIRHOOK_INFO {
-	UINT32                 Dir:1;
-	UINT32                 MtimeSet:1;
-	UINT32                 CaseInsensitive:1;
-	UINT32                 InodeSet:1;
-	INT64                  Mtime;
-	UINT64                 Inode;
+typedef struct {
+	BOOLEAN Dir;
+	BOOLEAN MtimeSet;
+	BOOLEAN SizeSet;
+	INT64 Mtime;
+	UINT64 Size;
 } GRUB_DIRHOOK_INFO;
 
 typedef INT32 (*GRUB_DIRHOOK) (const CHAR8 *name,
@@ -217,7 +217,7 @@ extern VOID GrubDriverExit(VOID);
 extern CHAR16 *GrubGetUuid(EFI_FS *This);
 extern BOOLEAN GrubFSProbe(EFI_FS *This);
 extern EFI_STATUS GrubDeviceInit(EFI_FS *This);
-extern EFI_STATUS GrubDeviceExit(EFI_FS *This);
+extern VOID GrubDeviceExit(EFI_FS *This);
 extern VOID GrubTimeToEfiTime(const INT64 t, EFI_TIME *tp);
 extern VOID CopyPathRelative(CHAR8 *dest, CHAR8 *src, INTN len);
 extern EFI_STATUS GrubOpen(EFI_GRUB_FILE *File);
@@ -229,6 +229,7 @@ extern EFI_STATUS GrubLabel(EFI_GRUB_FILE *File, CHAR8 **label);
 extern EFI_STATUS GrubCreateFile(EFI_GRUB_FILE **File, EFI_FS *This);
 extern VOID GrubDestroyFile(EFI_GRUB_FILE *File);
 extern UINT64 GrubGetFileSize(EFI_GRUB_FILE *File);
+extern EFI_STATUS GrubGetPathFileSize(EFI_FS *Fs, const CHAR8 *Path, UINT64 *Size);
 extern UINT64 GrubGetFileOffset(EFI_GRUB_FILE *File);
 extern VOID GrubSetFileOffset(EFI_GRUB_FILE *File, UINT64 Offset);
 extern CHAR16 *Utf8ToUtf16Alloc(CHAR8 *src);
@@ -238,7 +239,6 @@ extern CHAR8 *Utf16ToUtf8Alloc(CHAR16 *Src);
 extern EFI_STATUS Utf16ToUtf8NoAlloc(CHAR16 *Src, CHAR8 *dst, UINTN len);
 extern EFI_STATUS Utf16ToUtf8NoAllocUpdateLen(CHAR16 *Src, CHAR8 *dst, UINTN *len);
 extern EFI_STATUS FSInstall(EFI_FS *This, EFI_HANDLE ControllerHandle);
-extern VOID FSUninstall(EFI_FS *This, EFI_HANDLE ControllerHandle);
 extern EFI_STATUS EFIAPI FileOpenVolume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
 		EFI_FILE_HANDLE *Root);
 extern EFI_GUID *GetFSGuid(VOID);

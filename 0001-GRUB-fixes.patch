@@ -3,60 +3,64 @@ From: Pete Batard <pete@akeo.ie>
 Date: Mon, 5 Oct 2026 19:58:33 +0100
 Subject: [PATCH] GRUB fixes
 
+
+Includes EfiFs directory size hints for ext2 and Btrfs.
 ---
  grub-core/fs/affs.c                  |  2 +
- grub-core/fs/bfs.c                   | 14 +++---
- grub-core/fs/btrfs.c                 | 72 ++++++++++++++++++----------
+ grub-core/fs/bfs.c                   | 15 ++++---
+ grub-core/fs/btrfs.c                 | 77 +++++++++++++++++++++++++-----------
  grub-core/fs/cbfs.c                  |  2 +-
  grub-core/fs/cpio_common.c           |  2 +-
  grub-core/fs/erofs.c                 |  6 +++
+ grub-core/fs/ext2.c                  |  7 ++++
  grub-core/fs/f2fs.c                  |  2 +
  grub-core/fs/fat.c                   |  8 +++-
  grub-core/fs/hfs.c                   |  6 +++
  grub-core/fs/hfsplus.c               |  2 +
  grub-core/fs/hfspluscomp.c           |  4 ++
- grub-core/fs/iso9660.c               | 38 ++++++++++-----
+ grub-core/fs/iso9660.c               | 38 ++++++++++++------
  grub-core/fs/jfs.c                   |  3 +-
  grub-core/fs/nilfs2.c                |  4 +-
  grub-core/fs/ntfs.c                  |  2 +
  grub-core/fs/proc.c                  |  2 +-
- grub-core/fs/reiserfs.c              | 16 ++++++-
- grub-core/fs/sfs.c                   |  5 +-
- grub-core/fs/squash4.c               | 10 ++--
- grub-core/fs/tar.c                   |  7 ++-
+ grub-core/fs/reiserfs.c              | 16 +++++++-
+ grub-core/fs/sfs.c                   |  5 ++-
+ grub-core/fs/squash4.c               | 10 +++--
+ grub-core/fs/tar.c                   |  7 +++-
  grub-core/fs/udf.c                   |  2 +
  grub-core/fs/ufs.c                   |  2 +
  grub-core/fs/xfs.c                   |  2 +
- grub-core/fs/zfs/zfs.c               | 14 ++++--
+ grub-core/fs/zfs/zfs.c               | 14 +++++--
  grub-core/fs/zfs/zfs_lz4.c           |  2 +
- grub-core/kern/misc.c                | 12 ++---
- grub-core/lib/posix_wrap/limits.h    | 12 +++++
+ grub-core/kern/misc.c                | 12 +++---
+ grub-core/lib/posix_wrap/limits.h    | 12 ++++++
  grub-core/lib/xzembed/xz_dec_lzma2.c |  2 +
  grub-core/lib/xzembed/xz_stream.h    |  2 +-
  grub-core/lib/zstd/bitstream.h       |  2 +-
  grub-core/lib/zstd/fse_decompress.c  |  3 +-
  grub-core/lib/zstd/huf_decompress.c  |  2 +-
- grub-core/lib/zstd/mem.h             | 14 +++++-
- grub-core/lib/zstd/xxhash.c          |  7 ++-
+ grub-core/lib/zstd/mem.h             | 14 ++++++-
+ grub-core/lib/zstd/xxhash.c          |  7 ++--
  grub-core/lib/zstd/zstd_common.c     |  3 +-
  grub-core/lib/zstd/zstd_decompress.c |  1 -
- grub-core/lib/zstd/zstd_internal.h   | 14 +++++-
+ grub-core/lib/zstd/zstd_internal.h   | 14 ++++++-
  include/grub/arm64/types.h           |  4 ++
  include/grub/btrfs.h                 |  3 +-
  include/grub/exfat.h                 |  2 +
  include/grub/fat.h                   |  2 +
+ include/grub/fs.h                    |  2 +
  include/grub/hfs.h                   |  2 +
  include/grub/hfsplus.h               |  6 +++
- include/grub/misc.h                  |  5 ++
+ include/grub/misc.h                  |  5 +++
  include/grub/ntfs.h                  |  2 +
- include/grub/safemath.h              | 44 +++++++++++++++++
+ include/grub/safemath.h              | 44 +++++++++++++++++++++
  include/grub/term.h                  |  4 +-
- include/grub/types.h                 | 44 +++++++++++------
+ include/grub/types.h                 | 44 ++++++++++++++-------
  include/grub/unicode.h               |  2 +
  include/grub/x86_64/types.h          |  2 +-
  include/grub/zfs/zap_leaf.h          |  2 +
  include/grub/zfs/zio.h               |  2 +
- 52 files changed, 328 insertions(+), 101 deletions(-)
+ 54 files changed, 343 insertions(+), 101 deletions(-)
 
 diff --git a/grub-core/fs/affs.c b/grub-core/fs/affs.c
 index 520a001c7..23268812c 100644
@@ -79,7 +83,7 @@ index 520a001c7..23268812c 100644
  /* The location of `struct grub_affs_file' relative to the end of a
     file header block.  */
 diff --git a/grub-core/fs/bfs.c b/grub-core/fs/bfs.c
-index 78aeb051f..dda47febe 100644
+index 78aeb051f..9fb80f75f 100644
 --- a/grub-core/fs/bfs.c
 +++ b/grub-core/fs/bfs.c
 @@ -70,6 +70,7 @@ GRUB_MOD_LICENSE ("GPLv3+");
@@ -130,8 +134,16 @@ index 78aeb051f..dda47febe 100644
    return GRUB_ERR_NONE;
  }
  
+@@ -875,6 +873,7 @@ grub_bfs_dir_iter (const char *name, grub_uint64_t value,
+       return 0;
+     }
+ 
++  grub_memset (&info, 0, sizeof (info));
+   info.mtimeset = 1;
+ #ifdef MODE_AFS
+   info.mtime =
 diff --git a/grub-core/fs/btrfs.c b/grub-core/fs/btrfs.c
-index 1cd842ec0..cdd44ff31 100644
+index 1cd842ec0..aab2a1ac7 100644
 --- a/grub-core/fs/btrfs.c
 +++ b/grub-core/fs/btrfs.c
 @@ -41,9 +41,11 @@
@@ -322,7 +334,16 @@ index 1cd842ec0..cdd44ff31 100644
  }
  
  static ZSTD_customMem grub_zstd_allocator (void)
-@@ -2331,8 +2345,10 @@ grub_btrfs_dir (grub_device_t device, const char *path,
+@@ -2327,12 +2341,19 @@ grub_btrfs_dir (grub_device_t device, const char *path,
+ 	    {
+ 	      info.mtime = grub_le_to_cpu64 (inode.mtime.sec);
+ 	      info.mtimeset = 1;
++	      if (cdirel->type == GRUB_BTRFS_DIR_ITEM_TYPE_REGULAR)
++		{
++		  info.sizeset = 1;
++		  info.size = grub_le_to_cpu64 (inode.size);
++		}
+ 	    }
  	  c = cdirel->name[grub_le_to_cpu16 (cdirel->n)];
  	  cdirel->name[grub_le_to_cpu16 (cdirel->n)] = 0;
  	  info.dir = (cdirel->type == GRUB_BTRFS_DIR_ITEM_TYPE_DIRECTORY);
@@ -334,7 +355,7 @@ index 1cd842ec0..cdd44ff31 100644
  	  cdirel->name[grub_le_to_cpu16 (cdirel->n)] = c;
  	}
        r = next (data, &desc, &elemaddr, &elemsize, &key_out);
-@@ -2558,6 +2574,7 @@ grub_btrfs_embed (grub_device_t device __attribute__ ((unused)),
+@@ -2558,6 +2579,7 @@ grub_btrfs_embed (grub_device_t device __attribute__ ((unused)),
  }
  #endif
  
@@ -342,7 +363,7 @@ index 1cd842ec0..cdd44ff31 100644
  static grub_err_t
  grub_cmd_btrfs_info (grub_command_t cmd __attribute__ ((unused)), int argc,
  		     char **argv)
-@@ -2793,12 +2810,12 @@ grub_cmd_btrfs_list_subvols (struct grub_extcmd_context *ctxt,
+@@ -2793,12 +2815,12 @@ grub_cmd_btrfs_list_subvols (struct grub_extcmd_context *ctxt,
            char *old = output;
            if (num_only)
              output = grub_xasprintf("%s%"PRIuGRUB_UINT64_T"\n",
@@ -358,7 +379,7 @@ index 1cd842ec0..cdd44ff31 100644
            if (old)
              grub_free(old);
          }
-@@ -3101,6 +3118,7 @@ grub_cmd_btrfs_get_default_subvol (struct grub_extcmd_context *ctxt,
+@@ -3101,6 +3123,7 @@ grub_cmd_btrfs_get_default_subvol (struct grub_extcmd_context *ctxt,
  
    return GRUB_ERR_NONE;
  }
@@ -366,7 +387,7 @@ index 1cd842ec0..cdd44ff31 100644
  
  static struct grub_fs grub_btrfs_fs = {
    .name = "btrfs",
-@@ -3117,14 +3135,17 @@ static struct grub_fs grub_btrfs_fs = {
+@@ -3117,14 +3140,17 @@ static struct grub_fs grub_btrfs_fs = {
  #endif
  };
  
@@ -384,7 +405,7 @@ index 1cd842ec0..cdd44ff31 100644
    cmd_info = grub_register_command ("btrfs-info",
  				    grub_cmd_btrfs_info,
  				    "DEVICE",
-@@ -3139,12 +3160,15 @@ GRUB_MOD_INIT (btrfs)
+@@ -3139,12 +3165,15 @@ GRUB_MOD_INIT (btrfs)
  					 "[-p|-n] [-o var] DEVICE",
  					 "Print default BtrFS subvolume on "
  					 "DEVICE.", opt_default_subvol);
@@ -476,6 +497,24 @@ index 11cd4e110..ba95796fa 100644
  
  struct grub_erofs_map_blocks
  {
+diff --git a/grub-core/fs/ext2.c b/grub-core/fs/ext2.c
+index ebd461837..624b6a391 100644
+--- a/grub-core/fs/ext2.c
++++ b/grub-core/fs/ext2.c
+@@ -1012,6 +1012,13 @@ grub_ext2_dir_iter (const char *filename, enum grub_fshelp_filetype filetype,
+     {
+       info.mtimeset = 1;
+       info.mtime = grub_le_to_cpu32 (node->inode.mtime);
++      if ((filetype & GRUB_FSHELP_TYPE_MASK) == GRUB_FSHELP_REG &&
++	  !(node->inode.flags & grub_cpu_to_le32_compile_time (EXT4_ENCRYPT_FLAG)))
++	{
++	  info.sizeset = 1;
++	  info.size = grub_le_to_cpu32 (node->inode.size);
++	  info.size |= (grub_uint64_t) grub_le_to_cpu32 (node->inode.size_high) << 32;
++	}
+     }
+ 
+   info.dir = ((filetype & GRUB_FSHELP_TYPE_MASK) == GRUB_FSHELP_DIR);
 diff --git a/grub-core/fs/f2fs.c b/grub-core/fs/f2fs.c
 index 3963ffcf3..5c5f12757 100644
 --- a/grub-core/fs/f2fs.c
@@ -1526,6 +1565,21 @@ index 8d7e4a1e5..bf4441479 100644
  
  #ifdef GRUB_UTIL
  #include <grub/disk.h>
+diff --git a/include/grub/fs.h b/include/grub/fs.h
+index 89e4d2b9b..d2a42f2e5 100644
+--- a/include/grub/fs.h
++++ b/include/grub/fs.h
+@@ -40,8 +40,10 @@ struct grub_dirhook_info
+   unsigned mtimeset:1;
+   unsigned case_insensitive:1;
+   unsigned inodeset:1;
++  unsigned sizeset:1;
+   grub_int64_t mtime;
+   grub_uint64_t inode;
++  grub_uint64_t size;
+ };
+ 
+ typedef int (*grub_fs_dir_hook_t) (const char *filename,
 diff --git a/include/grub/hfs.h b/include/grub/hfs.h
 index e27993c42..7a1008778 100644
 --- a/include/grub/hfs.h
@@ -1886,6 +1940,3 @@ index 997b0c4d4..88dcce269 100644
  
  /*
   * Gang block headers are self-checksumming and contain an array
--- 
-2.56.0.windows.1
-

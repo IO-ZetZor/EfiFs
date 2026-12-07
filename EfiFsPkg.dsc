@@ -95,3 +95,10 @@
   EfiFsPkg/EfiFsPkg/Ufs2.inf
   EfiFsPkg/EfiFsPkg/Xfs.inf
   EfiFsPkg/EfiFsPkg/Zfs.inf
+
+!ifdef EFIFS_DIRECTORY_TEST
+  EfiFsPkg/tests/DirectoryTest.inf {
+    <LibraryClasses>
+      UefiApplicationEntryPoint|MdePkg/Library/UefiApplicationEntryPoint/UefiApplicationEntryPoint.inf
+  }
+!endif

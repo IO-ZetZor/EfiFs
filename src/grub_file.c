@@ -199,39 +199,38 @@ grub_disk_dev_unregister(grub_disk_dev_t dev)
 		}
 }
 
+static grub_device_t
+GrubCreateDevice(EFI_FS *FileSystem)
+{
+	grub_device_t Device = grub_zalloc(sizeof(*Device));
+
+	if (Device == NULL)
+		return NULL;
+	Device->disk = grub_zalloc(sizeof(*Device->disk));
+	if (Device->disk == NULL) {
+		grub_free(Device);
+		return NULL;
+	}
+	Device->disk->data = FileSystem;
+	return Device;
+}
+
 grub_device_t
 grub_device_open(const char *name)
 {
-	EFI_DEVICE_PATH* DevicePath = (EFI_DEVICE_PATH*)name;
-	EFI_FS *FileSystem;
-	struct grub_device* device;
+	const EFI_DEVICE_PATH *DevicePath = (const EFI_DEVICE_PATH *)name;
+	LIST_ENTRY *Link;
 
 	FS_ASSERT(DevicePath != NULL);
+	for (Link = FORWARD_LINK_REF(FsListHead); Link != &FsListHead;
+	     Link = FORWARD_LINK_REF((*Link))) {
+		EFI_FS *Fs = _CR(Link, EFI_FS, Link);
 
-	for (FileSystem = (EFI_FS *) FORWARD_LINK_REF(FsListHead); FileSystem != (EFI_FS *) &FsListHead;
-			FileSystem = (EFI_FS *) FileSystem->Flink) {
-		if (CompareDevicePaths(FileSystem->DevicePath, DevicePath) == 0)
-			break;
+		if (!Fs->Stopping && CompareDevicePaths(Fs->DevicePath, DevicePath) == 0)
+			return GrubCreateDevice(Fs);
 	}
-	if (FileSystem == (EFI_FS *) &FsListHead)
-		return NULL;
 
-	device = grub_zalloc(sizeof(struct grub_device));
-	if (device == NULL)
-		return NULL;
-	device->disk = grub_zalloc(sizeof(struct grub_disk));
-	if (device->disk == NULL) {
-		grub_free(device);
-		return NULL;
-	}
-	/* The private disk data is a pointer back to our EFI_FS */
-	device->disk->data = (void *) FileSystem;
-	/* Ideally, we'd fill the other disk data, such as total_sectors, name
-	 * and so on, but since we're doing the actual disk access through EFI
-	 * DiskIO rather than GRUB's disk.c, this doesn't seem to be needed.
-	 */
-
-	return device;
+	return NULL;
 }
 
 grub_err_t
@@ -249,65 +248,46 @@ GrubDeviceInit(EFI_FS *FileSystem)
 {
 	FS_ASSERT(FileSystem->DevicePath != NULL);
 
-	/* Insert this filesystem in our list */
-	InsertTailList(&FsListHead, (LIST_ENTRY *) FileSystem);
+	FileSystem->GrubDevice = GrubCreateDevice(FileSystem);
+	if (FileSystem->GrubDevice == NULL)
+		return EFI_OUT_OF_RESOURCES;
 
-	FileSystem->GrubDevice = (VOID *) grub_device_open((const char *)FileSystem->DevicePath);
-
-	if (FileSystem->GrubDevice == NULL) {
-		RemoveEntryList((LIST_ENTRY *)FileSystem);
-		return EFI_NOT_FOUND;
-	}
-
+	InsertTailList(&FsListHead, &FileSystem->Link);
 	return EFI_SUCCESS;
 }
 
-EFI_STATUS
+VOID
 GrubDeviceExit(EFI_FS *FileSystem)
 {
+	RemoveEntryList(&FileSystem->Link);
 	DiskCachePrintStats();
 	DiskCacheDrop(FileSystem);
 	grub_device_close((grub_device_t) FileSystem->GrubDevice);
-	RemoveEntryList((LIST_ENTRY *)FileSystem);
-
-	return EFI_SUCCESS;
 }
 
 EFI_STATUS
 GrubCreateFile(EFI_GRUB_FILE **File, EFI_FS *FileSystem)
 {
-	EFI_GRUB_FILE *NewFile;
-	grub_file_t f;
+	struct {
+		EFI_GRUB_FILE Efi;
+		struct grub_file Grub;
+	} *Storage = AllocateZeroPool(sizeof(*Storage));
 
-	NewFile = AllocateZeroPool(sizeof(*NewFile));
-	if (NewFile == NULL)
+	if (Storage == NULL)
 		return EFI_OUT_OF_RESOURCES;
-	NewFile->GrubFile = AllocateZeroPool(sizeof(*f));
-	if (NewFile->GrubFile == NULL) {
-		FreePool(NewFile);
-		return EFI_OUT_OF_RESOURCES;
-	}
 
-	/* Initialize the attributes */
-	NewFile->FileSystem = FileSystem;
-	if (FileSystem->RootFile != NULL)
-		CopyMem(&NewFile->EfiFile, &FileSystem->RootFile->EfiFile, sizeof(EFI_FILE));
-
-	f = (grub_file_t) NewFile->GrubFile;
-	f->device = (grub_device_t) FileSystem->GrubDevice;
-	f->fs = grub_fs_list;
-
-	*File = NewFile;
+	Storage->Efi.FileSystem = FileSystem;
+	Storage->Efi.GrubFile = &Storage->Grub;
+	Storage->Grub.device = (grub_device_t) FileSystem->GrubDevice;
+	Storage->Grub.fs = grub_fs_list;
+	*File = &Storage->Efi;
 	return EFI_SUCCESS;
 }
 
 VOID
 GrubDestroyFile(EFI_GRUB_FILE *File)
 {
-	if (File == NULL)
-		return;
-	if (File->GrubFile != NULL)
-		FreePool(File->GrubFile);
+	/* The EFI handle is the first member of its allocation. */
 	FreePool(File);
 }
 
@@ -316,6 +296,24 @@ GrubGetFileSize(EFI_GRUB_FILE *File)
 {
 	grub_file_t f = (grub_file_t) File->GrubFile;
 	return (UINT64) f->size;
+}
+
+EFI_STATUS
+GrubGetPathFileSize(EFI_FS *Fs, const CHAR8 *Path, UINT64 *Size)
+{
+	grub_fs_t p = grub_fs_list;
+	struct grub_file File = { .device = (grub_device_t)Fs->GrubDevice, .fs = p };
+	grub_err_t Err;
+
+	grub_errno = 0;
+	Err = p->fs_open(&File, Path);
+	if (Err != GRUB_ERR_NONE)
+		return GrubErrToEFIStatus(Err);
+
+	*Size = File.size;
+	if (p->fs_close != NULL)
+		p->fs_close(&File);
+	return EFI_SUCCESS;
 }
 
 UINT64
@@ -335,16 +333,37 @@ GrubSetFileOffset(EFI_GRUB_FILE *File, UINT64 Offset)
 /*
  * The following provides an EFI interface for each basic GRUB fs call
  */
+typedef struct {
+	GRUB_DIRHOOK Hook;
+	VOID *Data;
+} GRUB_DIR_CONTEXT;
+
+static int
+GrubDirHook(const char *Name, const struct grub_dirhook_info *Info, void *Data)
+{
+	GRUB_DIR_CONTEXT *Context = Data;
+	GRUB_DIRHOOK_INFO Entry = {
+		.Dir = Info->dir,
+		.MtimeSet = Info->mtimeset,
+		.SizeSet = Info->sizeset,
+		.Mtime = Info->mtimeset ? Info->mtime : 0,
+		.Size = Info->sizeset ? Info->size : 0,
+	};
+
+	return Context->Hook(Name, &Entry, Context->Data);
+}
+
 EFI_STATUS
 GrubDir(EFI_GRUB_FILE *File, const CHAR8 *path,
 		GRUB_DIRHOOK Hook, VOID *HookData)
 {
 	grub_fs_t p = grub_fs_list;
 	grub_file_t f = (grub_file_t) File->GrubFile;
+	GRUB_DIR_CONTEXT Context = { Hook, HookData };
 	grub_err_t rc;
 
 	grub_errno = 0;
-	rc = p->fs_dir(f->device, path, (grub_fs_dir_hook_t) Hook, HookData);
+	rc = p->fs_dir(f->device, path, GrubDirHook, &Context);
 	return GrubErrToEFIStatus(rc);
 }
 
@@ -367,7 +386,8 @@ GrubClose(EFI_GRUB_FILE *File)
 	grub_file_t f = (grub_file_t) File->GrubFile;
 
 	grub_errno = 0;
-	p->fs_close(f);
+	if (p->fs_close != NULL)
+		p->fs_close(f);
 }
 
 EFI_STATUS

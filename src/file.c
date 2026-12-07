@@ -26,6 +26,60 @@
 #include "driver.h"
 #include "diskcache.h"
 
+static const EFI_FILE FileProtocol;
+static VOID DropDirBatch(EFI_GRUB_FILE *File);
+
+static BOOLEAN
+RetainVolume(EFI_FS *Fs)
+{
+	EFI_TPL Tpl = BS->RaiseTPL(TPL_NOTIFY);
+	BOOLEAN Open = !Fs->Stopping;
+
+	if (Open)
+		Fs->OpenFiles++;
+	BS->RestoreTPL(Tpl);
+	return Open;
+}
+
+static VOID
+ReleaseVolume(EFI_FS *Fs)
+{
+	EFI_TPL Tpl = BS->RaiseTPL(TPL_NOTIFY);
+
+	Fs->OpenFiles--;
+	BS->RestoreTPL(Tpl);
+}
+
+static EFI_STATUS
+AllocateFileHandle(EFI_FS *Fs, EFI_GRUB_FILE **File)
+{
+	EFI_STATUS Status;
+
+	if (!RetainVolume(Fs))
+		return EFI_ACCESS_DENIED;
+
+	Status = GrubCreateFile(File, Fs);
+	if (EFI_ERROR(Status)) {
+		ReleaseVolume(Fs);
+		return Status;
+	}
+
+	(*File)->EfiFile = FileProtocol;
+	return EFI_SUCCESS;
+}
+
+static VOID
+DestroyFileHandle(EFI_GRUB_FILE *File)
+{
+	EFI_FS *Fs = File->FileSystem;
+
+	DropDirBatch(File);
+	if (!File->IsRoot && File->path != NULL)
+		FreePool(File->path);
+	GrubDestroyFile(File);
+	ReleaseVolume(Fs);
+}
+
 /**
  * Get EFI file name (for debugging)
  *
@@ -88,7 +142,7 @@ FileOpen(EFI_FILE_HANDLE This, EFI_FILE_HANDLE *New,
 	BOOLEAN AbsolutePath = (*Name == L'\\');
 
 	PrintInfo(L"Open(" PERCENT_P L"%s, \"%s\")\n", (UINTN) This,
-			IS_ROOT(File)?L" <ROOT>":L"", Name);
+			File->IsRoot?L" <ROOT>":L"", Name);
 
 	/* Fail unless opening read-only */
 	if (Mode != EFI_FILE_MODE_READ) {
@@ -97,18 +151,9 @@ FileOpen(EFI_FILE_HANDLE This, EFI_FILE_HANDLE *New,
 	}
 
 	/* Additional failures */
-	if ((StrCmp(Name, L"..") == 0) && IS_ROOT(File)) {
+	if ((StrCmp(Name, L"..") == 0) && File->IsRoot) {
 		PrintInfo(L"Trying to open <ROOT>'s parent\n");
 		return EFI_NOT_FOUND;
-	}
-
-	/* See if we're trying to reopen current (which the EFI Shell insists on doing) */
-	if ((*Name == 0) || (StrCmp(Name, L".") == 0)) {
-		PrintInfo(L"  Reopening %s\n", IS_ROOT(File)?L"<ROOT>":FileName(File));
-		File->RefCount++;
-		*New = This;
-		PrintInfo(L"  RET: " PERCENT_P L"\n", (UINTN) *New);
-		return EFI_SUCCESS;
 	}
 
 	/* If we have an absolute path, don't bother completing with the parent */
@@ -138,19 +183,11 @@ FileOpen(EFI_FILE_HANDLE This, EFI_FILE_HANDLE *New,
 	clean_path[0] = '/';
 	/* Find out if we're dealing with root by removing the junk */
 	CopyPathRelative(&clean_path[1], path, MAX_FILE_NAME_LEN - 1);
-	if (clean_path[1] == 0) {
-		/* We're dealing with the root */
-		PrintInfo(L"  Reopening <ROOT>\n");
-		*New = &File->FileSystem->RootFile->EfiFile;
-		/* Must make sure that DirIndex is reset too (NB: no concurrent access!) */
-		File->FileSystem->RootFile->DirIndex = 0;
-		PrintInfo(L"  RET: " PERCENT_P L"\n", (UINTN) *New);
-		return EFI_SUCCESS;
-	}
+	if (clean_path[1] == 0)
+		return FileOpenVolume(&File->FileSystem->FileIoInterface, New);
 
-	// TODO: eventually we should seek for already opened files and increase RefCount
 	/* Allocate and initialise an instance of a file */
-	Status = GrubCreateFile(&NewFile, File->FileSystem);
+	Status = AllocateFileHandle(File->FileSystem, &NewFile);
 	if (EFI_ERROR(Status)) {
 		PrintStatusError(Status, L"Could not instantiate file");
 		return Status;
@@ -158,9 +195,9 @@ FileOpen(EFI_FILE_HANDLE This, EFI_FILE_HANDLE *New,
 
 	NewFile->path = AllocatePool(strlena(clean_path)+1);
 	if (NewFile->path == NULL) {
-		GrubDestroyFile(NewFile);
 		PrintError(L"Could not instantiate path\n");
-		return EFI_OUT_OF_RESOURCES;
+		Status = EFI_OUT_OF_RESOURCES;
+		goto error;
 	}
 	strcpya(NewFile->path, clean_path);
 
@@ -179,9 +216,7 @@ FileOpen(EFI_FILE_HANDLE This, EFI_FILE_HANDLE *New,
 	if (EFI_ERROR(Status)) {
 		if (Status != EFI_NOT_FOUND)
 			PrintStatusError(Status, L"Could not get file attributes for '%s'", Name);
-		FreePool(NewFile->path);
-		GrubDestroyFile(NewFile);
-		return Status;
+		goto error;
 	}
 
 	/* Finally we can call on GRUB open() if it's a regular file */
@@ -190,17 +225,18 @@ FileOpen(EFI_FILE_HANDLE This, EFI_FILE_HANDLE *New,
 		if (EFI_ERROR(Status)) {
 			if (Status != EFI_NOT_FOUND)
 				PrintStatusError(Status, L"Could not open file '%s'", Name);
-			FreePool(NewFile->path);
-			GrubDestroyFile(NewFile);
-			return Status;
+			goto error;
 		}
 	}
 
-	NewFile->RefCount++;
 	*New = &NewFile->EfiFile;
 
 	PrintInfo(L"  RET: " PERCENT_P L"\n", (UINTN) *New);
 	return EFI_SUCCESS;
+
+error:
+	DestroyFileHandle(NewFile);
+	return Status;
 }
 
 /* Ex version */
@@ -230,21 +266,11 @@ FileClose(EFI_FILE_HANDLE This)
 	EFI_GRUB_FILE *File = _CR(This, EFI_GRUB_FILE, EfiFile);
 
 	PrintInfo(L"Close(" PERCENT_P L"|'%s') %s\n", (UINTN) This, FileName(File),
-		IS_ROOT(File)?L"<ROOT>":L"");
+		File->IsRoot?L"<ROOT>":L"");
 
-	/* Nothing to do it this is the root */
-	if (IS_ROOT(File))
-		return EFI_SUCCESS;
-
-	if (--File->RefCount == 0) {
-		/* Close the file if it's a regular one */
-		if (!File->IsDir)
-			GrubClose(File);
-		/* NB: basename points into File->path and does not need to be freed */
-		if (File->path != NULL)
-			FreePool(File->path);
-		GrubDestroyFile(File);
-	}
+	if (!File->IsDir)
+		GrubClose(File);
+	DestroyFileHandle(File);
 
 	return EFI_SUCCESS;
 }
@@ -269,42 +295,148 @@ FileDelete(EFI_FILE_HANDLE This)
 	return EFI_WARN_DELETE_FAILURE;
 }
 
-/* GRUB uses a callback for each directory entry, whereas EFI uses repeated
- * firmware generated calls to FileReadDir() to get the info for each entry,
- * so we have to reconcile the twos. For now, we'll re-issue a call to GRUB
- * dir(), and run through all the entries (to find the one we
- * are interested in) multiple times. Maybe later we'll try to optimize this
- * by building a one-off chained list of entries that we can parse...
+/* Collect directory entries in bounded batches. GRUB's callback iterator
+ * starts over on each invocation, so retain the entries EFI reads one by one.
  */
+#define DIR_BATCH_ENTRIES 128
+#define DIR_BATCH_NAME_BYTES 8192
+
 typedef struct {
-	EFI_FILE_INFO *Info;
-	INT64 Index;
-	EFI_STATUS Status;
-	const CHAR8 *Directory;
-	CHAR8 *Path;
-	UINTN PathCapacity;
-} DIR_READ;
+	GRUB_DIRHOOK_INFO Info;
+	UINTN NameOffset;
+} DIR_BATCH_ENTRY;
+
+struct _EFI_DIR_BATCH {
+	UINTN Next;
+	UINTN Count;
+	UINTN NameBytes;
+	UINT32 MediaId;
+	BOOLEAN Complete;
+	DIR_BATCH_ENTRY Entries[DIR_BATCH_ENTRIES];
+	CHAR8 Names[DIR_BATCH_NAME_BYTES];
+};
+
+typedef struct {
+	struct _EFI_DIR_BATCH *Batch;
+	UINT64 Skip;
+} DIR_BATCH_FILL;
+
+static BOOLEAN
+SkipDirEntry(const CHAR8 *Name, UINT64 *Skip)
+{
+	if (Name[0] == '.' && (Name[1] == 0 || (Name[1] == '.' && Name[2] == 0)))
+		return TRUE;
+
+	if (*Skip == 0)
+		return FALSE;
+	(*Skip)--;
+	return TRUE;
+}
 
 static INT32
-DirHook(const CHAR8 *name, const GRUB_DIRHOOK_INFO *DirInfo, VOID *Data)
+DirBatchHook(const CHAR8 *Name, const GRUB_DIRHOOK_INFO *Info, VOID *Data)
 {
-	DIR_READ *Read = (DIR_READ *) Data;
-	EFI_FILE_INFO *Info = Read->Info;
-	UINTN NameBytes;
-	EFI_TIME Time = { 1970, 01, 01, 00, 00, 00, 0, 0, 0, 0, 0};
+	DIR_BATCH_FILL *Fill = Data;
+	struct _EFI_DIR_BATCH *Batch = Fill->Batch;
+	UINTN Size;
+	DIR_BATCH_ENTRY *Entry;
 
-	/* Skip '.' and '..' and entries that precede the requested index. */
-	if ((name[0] == '.') && ((name[1] == 0) || ((name[1] == '.') && (name[2] == 0))))
+	if (SkipDirEntry(Name, &Fill->Skip))
 		return 0;
-	if (Read->Index-- != 0)
-		return 0;
-
-	NameBytes = (UINTN)(Info->Size - SIZE_OF_EFI_FILE_INFO);
-	Read->Status = Utf8ToUtf16NoAllocUpdateLen((CHAR8 *)name, Info->FileName, &NameBytes);
-	Info->Size = SIZE_OF_EFI_FILE_INFO + NameBytes;
-	if (EFI_ERROR(Read->Status))
+	Size = strlena(Name) + 1;
+	if (Batch->Count == DIR_BATCH_ENTRIES || Size > sizeof(Batch->Names) - Batch->NameBytes) {
+		Batch->Complete = FALSE;
 		return 1;
+	}
+	Entry = &Batch->Entries[Batch->Count++];
+	Entry->NameOffset = Batch->NameBytes;
+	Entry->Info = *Info;
+	CopyMem(Batch->Names + Batch->NameBytes, (VOID *)Name, Size);
+	Batch->NameBytes += Size;
+	return 0;
+}
 
+static VOID
+DropDirBatch(EFI_GRUB_FILE *File)
+{
+	if (File->DirBatch == NULL)
+		return;
+	FreePool(File->DirBatch);
+	File->DirBatch = NULL;
+}
+
+static VOID
+FillDirBatch(EFI_GRUB_FILE *File)
+{
+	EFI_FS *Fs = File->FileSystem;
+	const EFI_BLOCK_IO_MEDIA *Media = (Fs->DiskIo2 != NULL && Fs->BlockIo2 != NULL) ?
+		Fs->BlockIo2->Media : Fs->BlockIo->Media;
+	struct _EFI_DIR_BATCH *Batch = File->DirBatch;
+	EFI_STATUS Status;
+	DIR_BATCH_FILL Fill;
+
+	/* Let firmware check for a media change on every read of a removable drive. */
+	if (Media->RemovableMedia || !Media->MediaPresent) {
+		DropDirBatch(File);
+		return;
+	}
+
+	if (Batch == NULL) {
+		Batch = AllocateZeroPool(sizeof(*Batch));
+		if (Batch == NULL)
+			return; /* Fall back to reading one entry. */
+		Batch->MediaId = Media->MediaId;
+		File->DirBatch = Batch;
+	}
+
+	if (Batch->MediaId == Media->MediaId && (Batch->Next < Batch->Count || Batch->Complete))
+		return;
+
+	Batch->Next = Batch->Count = Batch->NameBytes = 0;
+	Batch->MediaId = Media->MediaId;
+	Batch->Complete = TRUE;
+	Fill.Batch = Batch;
+	Fill.Skip = File->DirIndex;
+	Status = GrubDir(File, File->path, DirBatchHook, &Fill);
+	if (EFI_ERROR(Status)) {
+		/* Retry as a single entry so a later bad entry cannot hide this one. */
+		DropDirBatch(File);
+	}
+}
+
+typedef struct {
+	const CHAR8 *Directory;
+	EFI_FILE_INFO *Info;
+	UINTN Size;
+	UINT64 Skip;
+	EFI_STATUS Status;
+	BOOLEAN Found;
+	CHAR8 *Path;
+	CHAR8 PathBuffer[MAX_FILE_NAME_LEN];
+} DIR_READ;
+
+static VOID
+FormatDirEntry(const CHAR8 *Name, const GRUB_DIRHOOK_INFO *DirInfo, DIR_READ *Read)
+{
+	EFI_FILE_INFO *Info = Read->Info;
+	EFI_TIME Time = { 1970, 01, 01, 00, 00, 00, 0, 0, 0, 0, 0 };
+	UINTN NameBytes = 0;
+	CHAR16 Dummy, *FileName = &Dummy;
+	UINTN DirLen, PrefixLen;
+	BOOLEAN AddSlash;
+
+	Read->Found = TRUE;
+	if (Read->Size > SIZE_OF_EFI_FILE_INFO) {
+		NameBytes = Read->Size - SIZE_OF_EFI_FILE_INFO;
+		FileName = Info->FileName;
+	}
+	Read->Status = Utf8ToUtf16NoAllocUpdateLen((CHAR8 *)Name, FileName, &NameBytes);
+	Read->Size = SIZE_OF_EFI_FILE_INFO + NameBytes;
+	if (EFI_ERROR(Read->Status))
+		return;
+
+	ZeroMem(Info, SIZE_OF_EFI_FILE_INFO);
+	Info->Size = Read->Size;
 	if (DirInfo->MtimeSet)
 		GrubTimeToEfiTime(DirInfo->Mtime, &Time);
 	CopyMem(&Info->CreateTime, &Time, sizeof(Time));
@@ -314,103 +446,99 @@ DirHook(const CHAR8 *name, const GRUB_DIRHOOK_INFO *DirInfo, VOID *Data)
 	Info->Attribute = EFI_FILE_READ_ONLY;
 	if (DirInfo->Dir) {
 		Info->Attribute |= EFI_FILE_DIRECTORY;
-	} else {
-		/* Regular files need a full path to look up their size. */
-		UINTN DirLen = strlena(Read->Directory);
-		BOOLEAN Slash = DirLen == 0 || Read->Directory[DirLen - 1] != '/';
-		UINTN PrefixLen = DirLen + Slash;
-
-		NameBytes = strlena(name) + 1;
-		if (NameBytes > ((UINTN)-1) - PrefixLen) {
-			Read->Status = EFI_OUT_OF_RESOURCES;
-			return 1;
-		}
-		if (PrefixLen + NameBytes > Read->PathCapacity) {
-			CHAR8 *Path = AllocatePool(PrefixLen + NameBytes);
-
-			if (Path == NULL) {
-				Read->Status = EFI_OUT_OF_RESOURCES;
-				return 1;
-			}
-			Read->Path = Path;
-		}
-		CopyMem(Read->Path, (VOID *)Read->Directory, DirLen);
-		if (Slash)
-			Read->Path[DirLen] = '/';
-		CopyMem(Read->Path + PrefixLen, (VOID *)name, NameBytes);
+		return;
+	}
+	if (DirInfo->SizeSet) {
+		Info->FileSize = DirInfo->Size;
+		Info->PhysicalSize = DirInfo->Size;
+		return;
 	}
 
+	/* Keep the full path alive until the directory callback has returned. */
+	DirLen = strlena(Read->Directory);
+	AddSlash = DirLen == 0 || Read->Directory[DirLen - 1] != '/';
+	PrefixLen = DirLen + AddSlash;
+	NameBytes = strlena(Name) + 1;
+	if (NameBytes > ((UINTN)-1) - PrefixLen) {
+		Read->Status = EFI_OUT_OF_RESOURCES;
+		return;
+	}
+	Read->Path = Read->PathBuffer;
+	if (PrefixLen + NameBytes > sizeof(Read->PathBuffer)) {
+		Read->Path = AllocatePool(PrefixLen + NameBytes);
+		if (Read->Path == NULL) {
+			Read->Status = EFI_OUT_OF_RESOURCES;
+			return;
+		}
+	}
+	CopyMem(Read->Path, (VOID *)Read->Directory, DirLen);
+	if (AddSlash)
+		Read->Path[DirLen] = '/';
+	CopyMem(Read->Path + PrefixLen, (VOID *)Name, NameBytes);
+}
+
+static INT32
+DirHook(const CHAR8 *Name, const GRUB_DIRHOOK_INFO *Info, VOID *Data)
+{
+	DIR_READ *Read = Data;
+
+	if (SkipDirEntry(Name, &Read->Skip))
+		return 0;
+	FormatDirEntry(Name, Info, Read);
 	return 1;
 }
 
-/**
- * Read directory entry
- *
- * @v file			EFI file
- * @v Len			Length to read
- * @v Data			Data buffer
- * @ret Status		EFI status code
- */
 static EFI_STATUS
 FileReadDir(EFI_GRUB_FILE *File, UINTN *Len, VOID *Data)
 {
-	EFI_FILE_INFO *Info = (EFI_FILE_INFO *) Data;
 	EFI_STATUS Status;
-	CHAR8 Path[MAX_FILE_NAME_LEN];
-	DIR_READ Read = { Info, File->DirIndex, EFI_SUCCESS, File->path, Path, sizeof(Path) };
+	struct _EFI_DIR_BATCH *Batch;
+	BOOLEAN Cached;
+	DIR_READ Read = { .Directory = File->path, .Info = Data, .Size = *Len, .Skip = File->DirIndex };
 
-	if (*Len < MINIMUM_INFO_LENGTH) {
-		*Len = MINIMUM_INFO_LENGTH;
-		return EFI_BUFFER_TOO_SMALL;
+	if (Data == NULL && *Len != 0)
+		return EFI_INVALID_PARAMETER;
+
+	FillDirBatch(File);
+	Batch = File->DirBatch;
+	Cached = Batch != NULL && Batch->Next < Batch->Count;
+	if (Cached) {
+		DIR_BATCH_ENTRY *Entry = &Batch->Entries[Batch->Next];
+
+		FormatDirEntry(Batch->Names + Entry->NameOffset, &Entry->Info, &Read);
+	} else if (Batch == NULL || !Batch->Complete) {
+		Status = GrubDir(File, File->path, DirHook, &Read);
+		if (EFI_ERROR(Status))
+			goto done;
 	}
 
-	ZeroMem(Info, SIZE_OF_EFI_FILE_INFO);
-	Info->Size = *Len;
-
-	Status = GrubDir(File, File->path, DirHook, &Read);
-	if (EFI_ERROR(Status)) {
-		PrintStatusError(Status, L"Directory listing failed");
+	Status = Read.Status;
+	if (Status == EFI_BUFFER_TOO_SMALL)
+		*Len = Read.Size;
+	if (EFI_ERROR(Status))
 		goto done;
-	}
-	if (Read.Index >= 0) {
+	if (!Read.Found) {
 		*Len = 0;
 		goto done;
 	}
-	if (EFI_ERROR(Read.Status)) {
-		Status = Read.Status;
-		if (Status == EFI_BUFFER_TOO_SMALL)
-			*Len = (UINTN)Info->Size;
-		goto done;
-	}
 
-	if (!(Info->Attribute & EFI_FILE_DIRECTORY)) {
-		EFI_GRUB_FILE *TmpFile;
-		EFI_STATUS OpenStatus;
+	if (Read.Path != NULL) {
+		EFI_STATUS OpenStatus = GrubGetPathFileSize(File->FileSystem, Read.Path, &Read.Info->FileSize);
 
-		Status = GrubCreateFile(&TmpFile, File->FileSystem);
-		if (EFI_ERROR(Status)) {
-			PrintStatusError(Status, L"Unable to create temporary file");
-			goto done;
-		}
-		TmpFile->path = Read.Path;
-
-		OpenStatus = GrubOpen(TmpFile);
 		if (EFI_ERROR(OpenStatus)) {
-			// TODO: EFI_NO_MAPPING is returned for links...
-			PrintStatusError(OpenStatus, L"Unable to obtain the size of '%s'", Info->FileName);
+			PrintStatusError(OpenStatus, L"Unable to obtain the size of '%s'", Read.Info->FileName);
 		} else {
-			Info->FileSize = GrubGetFileSize(TmpFile);
-			Info->PhysicalSize = Info->FileSize;
-			GrubClose(TmpFile);
+			Read.Info->PhysicalSize = Read.Info->FileSize;
 		}
-		GrubDestroyFile(TmpFile);
 	}
 
-	*Len = (UINTN)Info->Size;
+	if (Cached)
+		Batch->Next++;
 	File->DirIndex++;
+	*Len = Read.Size;
 
 done:
-	if (Read.Path != Path)
+	if (Read.Path != NULL && Read.Path != Read.PathBuffer)
 		FreePool(Read.Path);
 	return Status;
 }
@@ -428,8 +556,9 @@ FileRead(EFI_FILE_HANDLE This, UINTN *Len, VOID *Data)
 {
 	EFI_GRUB_FILE *File = _CR(This, EFI_GRUB_FILE, EfiFile);
 
-	PrintInfo(L"Read(" PERCENT_P L"|'%s', %d) %s\n", (UINTN) This, FileName(File),
-			*Len, File->IsDir?L"<DIR>":L"");
+	if (LogLevel >= FS_LOGLEVEL_INFO)
+		PrintInfo(L"Read(" PERCENT_P L"|'%s', %d) %s\n", (UINTN) This, FileName(File),
+				*Len, File->IsDir?L"<DIR>":L"");
 
 	/* If this is a directory, then fetch the directory entries */
 	if (File->IsDir)
@@ -489,6 +618,7 @@ FileSetPosition(EFI_FILE_HANDLE This, UINT64 Position)
 	if (File->IsDir) {
 		if (Position != 0)
 			return EFI_INVALID_PARAMETER;
+		DropDirBatch(File);
 		File->DirIndex = 0;
 		return EFI_SUCCESS;
 	}
@@ -526,7 +656,7 @@ FileGetPosition(EFI_FILE_HANDLE This, UINT64 *Position)
 {
 	EFI_GRUB_FILE *File = _CR(This, EFI_GRUB_FILE, EfiFile);
 
-	PrintInfo(L"GetPosition(" PERCENT_P L"|'%s', %lld)\n", (UINTN) This, FileName(File));
+	PrintInfo(L"GetPosition(" PERCENT_P L"|'%s')\n", (UINTN) This, FileName(File));
 
 	if (File->IsDir)
 		*Position = File->DirIndex;
@@ -728,83 +858,56 @@ FileFlushEx(EFI_FILE_HANDLE This, EFI_FILE_IO_TOKEN *Token)
 EFI_STATUS EFIAPI
 FileOpenVolume(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_HANDLE *Root)
 {
-	EFI_FS *FSInstance = _CR(This, EFI_FS, FileIoInterface);
+	EFI_FS *Fs = _CR(This, EFI_FS, FileIoInterface);
+	EFI_GRUB_FILE *File;
+	EFI_STATUS Status;
 
 	PrintInfo(L"OpenVolume\n");
-	*Root = &FSInstance->RootFile->EfiFile;
+	Status = AllocateFileHandle(Fs, &File);
+	if (EFI_ERROR(Status))
+		return Status;
 
+	File->path = "/";
+	File->basename = File->path + 1;
+	File->IsDir = TRUE;
+	File->IsRoot = TRUE;
+	*Root = &File->EfiFile;
 	return EFI_SUCCESS;
 }
 
-/**
- * Install the EFI simple file system protocol
- * If successful this call instantiates a new FS#: drive, that is made
- * available on the next 'map -r'. Note that all this call does is add
- * the FS protocol. OpenVolume won't be called until a process tries
- * to access a file or the root directory on the volume.
- */
+static const EFI_FILE FileProtocol = {
+	.Revision = EFI_FILE_PROTOCOL_REVISION2,
+	.Open = FileOpen,
+	.Close = FileClose,
+	.Delete = FileDelete,
+	.Read = FileRead,
+	.Write = FileWrite,
+	.GetPosition = FileGetPosition,
+	.SetPosition = FileSetPosition,
+	.GetInfo = FileGetInfo,
+	.SetInfo = FileSetInfo,
+	.Flush = FileFlush,
+	.OpenEx = FileOpenEx,
+	.ReadEx = FileReadEx,
+	.WriteEx = FileWriteEx,
+	.FlushEx = FileFlushEx,
+};
+
 EFI_STATUS
 FSInstall(EFI_FS *This, EFI_HANDLE ControllerHandle)
 {
-	EFI_STATUS Status;
-	CHAR16* DevicePathString;
-
-	/* Check if it's a filesystem we can handle */
 	if (!GrubFSProbe(This))
 		return EFI_UNSUPPORTED;
 
-	DevicePathString = ToDevicePathString(This->DevicePath);
-	PrintInfo(L"FSInstall: %s\n", DevicePathString);
-	FreePool(DevicePathString);
+	if (LogLevel >= FS_LOGLEVEL_INFO) {
+		CHAR16 *DevicePathString = ToDevicePathString(This->DevicePath);
 
-	/* Initialize the root handle */
-	Status = GrubCreateFile(&This->RootFile, This);
-	if (EFI_ERROR(Status)) {
-		PrintStatusError(Status, L"Could not create root file");
-		return Status;
+		if (DevicePathString != NULL) {
+			PrintInfo(L"FSInstall: %s\n", DevicePathString);
+			FreePool(DevicePathString);
+		}
 	}
 
-	/* Setup the EFI part */
-	This->RootFile->EfiFile.Revision = EFI_FILE_PROTOCOL_REVISION2;
-	This->RootFile->EfiFile.Open = FileOpen;
-	This->RootFile->EfiFile.Close = FileClose;
-	This->RootFile->EfiFile.Delete = FileDelete;
-	This->RootFile->EfiFile.Read = FileRead;
-	This->RootFile->EfiFile.Write = FileWrite;
-	This->RootFile->EfiFile.GetPosition = FileGetPosition;
-	This->RootFile->EfiFile.SetPosition = FileSetPosition;
-	This->RootFile->EfiFile.GetInfo = FileGetInfo;
-	This->RootFile->EfiFile.SetInfo = FileSetInfo;
-	This->RootFile->EfiFile.Flush = FileFlush;
-	This->RootFile->EfiFile.OpenEx = FileOpenEx;
-	This->RootFile->EfiFile.ReadEx = FileReadEx;
-	This->RootFile->EfiFile.WriteEx = FileWriteEx;
-	This->RootFile->EfiFile.FlushEx = FileFlushEx;
-
-	/* Setup the other attributes */
-	This->RootFile->path = "/";
-	This->RootFile->basename = &This->RootFile->path[1];
-	This->RootFile->IsDir = TRUE;
-
-	/* Install the simple file system protocol. */
-	Status = BS->InstallMultipleProtocolInterfaces(&ControllerHandle,
-			&gEfiSimpleFileSystemProtocolGuid, &This->FileIoInterface,
-			NULL);
-	if (EFI_ERROR(Status)) {
-		PrintStatusError(Status, L"Could not install simple file system protocol");
-		return Status;
-	}
-
-	return EFI_SUCCESS;
-}
-
-/* Uninstall EFI simple file system protocol */
-VOID
-FSUninstall(EFI_FS *This, EFI_HANDLE ControllerHandle)
-{
-	PrintInfo(L"FSUninstall\n");
-
-	BS->UninstallMultipleProtocolInterfaces(ControllerHandle,
-			&gEfiSimpleFileSystemProtocolGuid, &This->FileIoInterface,
-			NULL);
+	return BS->InstallMultipleProtocolInterfaces(&ControllerHandle,
+			&gEfiSimpleFileSystemProtocolGuid, &This->FileIoInterface, NULL);
 }

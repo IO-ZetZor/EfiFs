@@ -31,8 +31,7 @@ EFI_GUID *MutexGUID = NULL;
 /* Keep a global copy of our ImageHanle */
 EFI_HANDLE EfiImageHandle = NULL;
 
-/* Handle for our custom protocol/mutex instance */
-static EFI_HANDLE MutexHandle = NULL;
+static BOOLEAN Unloading;
 
 /* Custom protocol/mutex definition */
 typedef struct {
@@ -75,12 +74,20 @@ FSGetControllerName2(EFI_COMPONENT_NAME2_PROTOCOL *This,
 	return EFI_UNSUPPORTED;
 }
 
-static VOID
-FreeFsInstance(EFI_FS *Instance) {
-	if (Instance == NULL)
-		return;
-	GrubDestroyFile(Instance->RootFile);
-	FreePool(Instance);
+static EFI_FS *
+FindFs(EFI_HANDLE Controller)
+{
+	LIST_ENTRY *Link;
+
+	for (Link = FORWARD_LINK_REF(FsListHead); Link != &FsListHead;
+	     Link = FORWARD_LINK_REF((*Link))) {
+		EFI_FS *Fs = _CR(Link, EFI_FS, Link);
+
+		if (Fs->Controller == Controller)
+			return Fs;
+	}
+
+	return NULL;
 }
 
 /*
@@ -94,6 +101,9 @@ FSBindingSupported(EFI_DRIVER_BINDING_PROTOCOL *This,
 {
 	EFI_STATUS Status;
 	EFI_DISK_IO_PROTOCOL *DiskIo;
+
+	if (Unloading)
+		return EFI_NOT_READY;
 
 	/* Only test the required Disk I/O protocol. Start also tries Disk I/O 2. */
 	Status = BS->OpenProtocol(ControllerHandle,
@@ -119,6 +129,8 @@ FSBindingStart(EFI_DRIVER_BINDING_PROTOCOL *This,
 	EFI_STATUS Status;
 	EFI_FS *Instance;
 	PrintDebug(L"FSBindingStart\n");
+	if (Unloading)
+		return EFI_NOT_READY;
 
 	/* Allocate a new instance of a filesystem */
 	Instance = AllocateZeroPool(sizeof(EFI_FS));
@@ -127,6 +139,7 @@ FSBindingStart(EFI_DRIVER_BINDING_PROTOCOL *This,
 		PrintStatusError(Status, L"Could not allocate a new file system instance");
 		return Status;
 	}
+	Instance->Controller = ControllerHandle;
 	Instance->FileIoInterface.Revision = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_REVISION;
 	Instance->FileIoInterface.OpenVolume = FileOpenVolume;
 
@@ -173,6 +186,7 @@ FSBindingStart(EFI_DRIVER_BINDING_PROTOCOL *This,
 			This->DriverBindingHandle, ControllerHandle,
 			EFI_OPEN_PROTOCOL_BY_DRIVER);
 	if (EFI_ERROR(Status)) {
+		Instance->DiskIo = NULL;
 		PrintStatusError(Status, L"Could not access the DiskIo protocol");
 		goto error;
 	}
@@ -200,7 +214,7 @@ error:
 		if (Instance->DiskIo != NULL)
 			BS->CloseProtocol(ControllerHandle, &gEfiDiskIoProtocolGuid,
 				This->DriverBindingHandle, ControllerHandle);
-		FreeFsInstance(Instance);
+		FreePool(Instance);
 	}
 	return Status;
 }
@@ -211,36 +225,40 @@ FSBindingStop(EFI_DRIVER_BINDING_PROTOCOL *This,
 		EFI_HANDLE *ChildHandleBuffer)
 {
 	EFI_STATUS Status;
+	EFI_TPL OldTpl;
 	EFI_FS *Instance;
-	EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *FileIoInterface;
 
 	PrintDebug(L"FSBindingStop\n");
 
-	/* Get a pointer back to our FS instance through its installed protocol */
-	Status = BS->OpenProtocol(ControllerHandle,
-			&gEfiSimpleFileSystemProtocolGuid, (VOID **) &FileIoInterface,
-			This->DriverBindingHandle, ControllerHandle,
-			EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+	OldTpl = BS->RaiseTPL(TPL_NOTIFY);
+	Instance = FindFs(ControllerHandle);
+	if (Instance == NULL) {
+		BS->RestoreTPL(OldTpl);
+		return EFI_NOT_FOUND;
+	}
+	if (Instance->OpenFiles != 0 || Instance->Stopping) {
+		BS->RestoreTPL(OldTpl);
+		return EFI_ACCESS_DENIED;
+	}
+	Instance->Stopping = TRUE;
+	BS->RestoreTPL(OldTpl);
+
+	Status = BS->UninstallMultipleProtocolInterfaces(ControllerHandle,
+			&gEfiSimpleFileSystemProtocolGuid, &Instance->FileIoInterface, NULL);
 	if (EFI_ERROR(Status)) {
-		PrintStatusError(Status, L"Could not locate our instance");
+		Instance->Stopping = FALSE;
 		return Status;
 	}
 
-	Instance = _CR(FileIoInterface, EFI_FS, FileIoInterface);
-	FSUninstall(Instance, ControllerHandle);
+	GrubDeviceExit(Instance);
 
-	Status = GrubDeviceExit(Instance);
-	if (EFI_ERROR(Status)) {
-		PrintStatusError(Status, L"Could not destroy grub device");
-	}
-
-	BS->CloseProtocol(ControllerHandle, &gEfiDiskIo2ProtocolGuid,
-			This->DriverBindingHandle, ControllerHandle);
+	if (Instance->DiskIo2 != NULL)
+		BS->CloseProtocol(ControllerHandle, &gEfiDiskIo2ProtocolGuid,
+				This->DriverBindingHandle, ControllerHandle);
 	BS->CloseProtocol(ControllerHandle, &gEfiDiskIoProtocolGuid,
 			This->DriverBindingHandle, ControllerHandle);
 
-	FreeFsInstance(Instance);
-
+	FreePool(Instance);
 	return EFI_SUCCESS;
 }
 
@@ -329,45 +347,50 @@ EFI_STATUS EFIAPI
 FSDriverUninstall(EFI_HANDLE ImageHandle)
 {
 	EFI_STATUS Status;
-	UINTN NumHandles;
-	EFI_HANDLE *Handles = NULL;
+	LIST_ENTRY *Link;
 	UINTN i;
 
-	/* Enumerate all handles */
-	Status = BS->LocateHandleBuffer(AllHandles, NULL, NULL, &NumHandles, &Handles);
+	if (Unloading)
+		return EFI_ACCESS_DENIED;
 
-	/* Disconnect controllers linked to our driver. This action will trigger a call to BindingStop */
-	if (Status == EFI_SUCCESS) {
-		for (i=0; i<NumHandles; i++) {
-			/* Make sure to filter on DriverBindingHandle,  else EVERYTHING gets disconnected! */
-			Status = BS->DisconnectController(Handles[i], FSDriverBinding.DriverBindingHandle, NULL);
-			if (Status == EFI_SUCCESS)
-				PrintDebug(L"DisconnectController[%d]\n", i);
-		}
-	} else {
-		PrintStatusError(Status, L"Unable to enumerate handles");
+	for (Link = FORWARD_LINK_REF(FsListHead); Link != &FsListHead;
+	     Link = FORWARD_LINK_REF((*Link))) {
+		EFI_FS *Fs = _CR(Link, EFI_FS, Link);
+
+		if (Fs->OpenFiles != 0 || Fs->Stopping)
+			return EFI_ACCESS_DENIED;
 	}
-	if (Handles != NULL)
-		BS->FreePool(Handles);
 
-	/* Now that all controllers are disconnected, we can safely remove our protocols */
-	BS->UninstallMultipleProtocolInterfaces(ImageHandle,
+	Unloading = TRUE;
+	while ((Link = FORWARD_LINK_REF(FsListHead)) != &FsListHead) {
+		EFI_HANDLE Controller = _CR(Link, EFI_FS, Link)->Controller;
+
+		Status = BS->DisconnectController(Controller, FSDriverBinding.DriverBindingHandle, NULL);
+		if (EFI_ERROR(Status))
+			goto error;
+		if (FindFs(Controller) != NULL) {
+			Status = EFI_DEVICE_ERROR;
+			goto error;
+		}
+	}
+
+	Status = BS->UninstallMultipleProtocolInterfaces(ImageHandle,
 			&gEfiDriverBindingProtocolGuid, &FSDriverBinding,
 			&gEfiComponentNameProtocolGuid, &FSComponentName,
 			&gEfiComponentName2ProtocolGuid, &FSComponentName2,
-			NULL);
+			MutexGUID, &MutexProtocol, NULL);
+	if (EFI_ERROR(Status))
+		goto error;
 
-	/* Release the relevant GRUB module(s) */
 	for (i = 0; GrubModuleExit[i] != NULL; i++)
 		GrubModuleExit[i]();
 
-	/* Uninstall our mutex (we're the only instance that can run this code) */
-	BS->UninstallMultipleProtocolInterfaces(MutexHandle,
-				MutexGUID, &MutexProtocol,
-				NULL);
-
 	PrintDebug(L"FS driver uninstalled.\n");
 	return EFI_SUCCESS;
+
+error:
+	Unloading = FALSE;
+	return Status;
 }
 
 /**
@@ -407,14 +430,6 @@ FSDriverInstall(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable)
 		PrintStatusError(Status, L"Could not locate global mutex");
 		return Status;
 	}
-	Status = BS->InstallMultipleProtocolInterfaces(&MutexHandle,
-			MutexGUID, &MutexProtocol,
-			NULL);
-	if (EFI_ERROR(Status)) {
-		PrintStatusError(Status, L"Could not install global mutex");
-		return Status;
-	}
-
 	/* Grab a handle to this image, so that we can add an unload to our driver */
 	Status = BS->OpenProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid,
 			(VOID **) &LoadedImage, ImageHandle,
@@ -428,25 +443,24 @@ FSDriverInstall(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable)
 	FSDriverBinding.ImageHandle = ImageHandle;
 	FSDriverBinding.DriverBindingHandle = ImageHandle;
 
-	/* Install driver */
+	InitializeListHead(&FsListHead);
+	for (i = 0; GrubModuleInit[i] != NULL; i++)
+		GrubModuleInit[i]();
+
+	/* Install the driver and its duplicate-load guard together. */
 	Status = BS->InstallMultipleProtocolInterfaces(&FSDriverBinding.DriverBindingHandle,
 			&gEfiDriverBindingProtocolGuid, &FSDriverBinding,
 			&gEfiComponentNameProtocolGuid, &FSComponentName,
 			&gEfiComponentName2ProtocolGuid, &FSComponentName2,
-			NULL);
+			MutexGUID, &MutexProtocol, NULL);
 	if (EFI_ERROR(Status)) {
+		for (i = 0; GrubModuleExit[i] != NULL; i++)
+			GrubModuleExit[i]();
 		PrintStatusError(Status, L"Could not bind driver");
 		return Status;
 	}
 
-	/* Register the uninstall callback */
 	LoadedImage->Unload = FSDriverUninstall;
-
-	/* Initialize the relevant GRUB fs module(s) */
-	for (i = 0; GrubModuleInit[i] != NULL; i++)
-		GrubModuleInit[i]();
-
-	InitializeListHead(&FsListHead);
 
 	PrintDebug(L"FS driver installed.\n");
 	return EFI_SUCCESS;

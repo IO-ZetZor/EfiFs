@@ -16,32 +16,13 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* EfiFs reads straight through to the firmware, one request at a time, with no
- * cache in between - GRUB normally puts its sector cache in kern/disk.c, which
- * EfiFs does not link.  Metadata is what suffers: an Open() on btrfs re-walks
- * the chunk, root, FS and directory trees, re-reading the same nodes each time
- * (#56).  Bulk reads on the same volume are unaffected.
- *
- * Direct-mapped, one slot per hashed 4 KiB block, no chains: a miss simply
- * overwrites its slot.  64 lazily allocated slots, so 256 KiB at worst and
- * nothing at all until something is read.
- *
- * Invariants:
- *  - a read is never widened.  A block off the end of the medium, or a medium
- *    of unknown size, is served straight through;
- *  - a read is never failed by the cache.  A failed allocation degrades to
- *    pass-through;
- *  - a fill publishes its key after the buffer is complete, so no reader sees
- *    a partial block;
- *  - no locking.  grub_disk_read() is a leaf and firmware I/O does not
- *    re-enter it;
- *  - read-only filesystem, so nothing to invalidate on write.
+/* Cache filesystem metadata without splitting an ordinary firmware read.
+ * Slots are shared by all volumes bound to this driver. At most 256 KiB
+ * of data buffers are allocated, and detach drops only the volume's slots.
+ * Like the GRUB filesystem code, this path assumes serialized file I/O.
  */
-
 /* The host unit test stands in for these; see tests/diskcache_host.c. */
 #ifndef DISKCACHE_HOST_TEST
-#include <grub/err.h>
-#include <grub/misc.h>
 #include <grub/disk.h>
 #include "driver.h"
 #endif
@@ -57,51 +38,60 @@
 #define DISKCACHE_BULK_BYPASS (128 * 1024)
 #endif
 
+static grub_uint64_t CacheHits, CacheMisses, CacheReads, CacheBypassed;
+
+#ifndef DISKCACHE_DISABLE
 typedef struct {
-	UINT8  *Data;
-	UINT64  Block;
-	UINT64  MediaBytes;
-	UINT32  MediaId;
-	UINT32  BlockSize;
-	UINT8   Valid;
+	UINT64 Bytes;
+	UINT32 Id;
+	UINT32 BlockSize;
+} DISKCACHE_MEDIA;
+
+typedef struct {
+	EFI_FS *Owner;
+	UINT8 *Data;
+	UINT64 Block;
+	DISKCACHE_MEDIA Media;
 } DISKCACHE_SLOT;
 
-static grub_uint64_t CacheHits, CacheMisses, CacheReads, CacheBypassed;
-#ifndef DISKCACHE_DISABLE
 static DISKCACHE_SLOT CacheSlots[DISKCACHE_SLOTS];
-#endif
 
-/* Multiply-shift: block indices arrive in clusters, and a plain mask would
- * collide two clusters DISKCACHE_SLOTS apart. */
-#ifndef DISKCACHE_DISABLE
-static UINTN CacheIndex(UINT64 Block) {
-	UINT64 h = Block * 0x9E3779B97F4A7C15ULL;
-	return (UINTN)((h >> 47) & (DISKCACHE_SLOTS - 1));
+static DISKCACHE_SLOT *CacheSlot(EFI_FS *Fs, UINT64 Block) {
+	UINT64 Key = Block ^ ((UINTN)Fs >> 3);
+	UINT64 Hash = Key * 0x9E3779B97F4A7C15ULL;
+
+	/* Scale the high bits into the slot range. */
+	return &CacheSlots[((Hash >> 32) * DISKCACHE_SLOTS) >> 32];
+}
+
+static BOOLEAN CacheHit(const DISKCACHE_SLOT *Slot, EFI_FS *Fs,
+                        UINT64 Block, const DISKCACHE_MEDIA *Media) {
+	return Slot->Owner == Fs && Slot->Block == Block &&
+		Slot->Media.Id == Media->Id && Slot->Media.BlockSize == Media->BlockSize &&
+		Slot->Media.Bytes == Media->Bytes;
+}
+
+static UINT64 CacheMediaBytes(const EFI_BLOCK_IO_MEDIA *Media) {
+	/* LastBlock counts native blocks. Zero means the size is unknown. */
+	if (Media->BlockSize == 0 || Media->LastBlock >= ((UINT64)-1) / Media->BlockSize)
+		return 0;
+	return (Media->LastBlock + 1) * Media->BlockSize;
 }
 #endif
 
-/* Media info comes from BlockIo, reads from DiskIo - as before. */
-static EFI_BLOCK_IO_MEDIA *CacheMedia(EFI_FS *Fs) {
-	return (Fs->BlockIo2 != NULL) ? Fs->BlockIo2->Media : Fs->BlockIo->Media;
-}
-
-#ifndef DISKCACHE_DISABLE
-static UINT64 CacheMediaBytes(EFI_FS *Fs) {
-	EFI_BLOCK_IO_MEDIA *Media = CacheMedia(Fs);
-	if (Media == NULL || Media->BlockSize == 0) return 0;
-	/* LastBlock counts BlockSize units, not 512-byte sectors. */
-	return ((UINT64)Media->LastBlock + 1) * Media->BlockSize;
-}
-#endif
-
-VOID DiskCacheFlush() {
+VOID DiskCacheDrop(EFI_FS *Fs) {
 #ifndef DISKCACHE_DISABLE
 	for (UINTN i = 0; i < DISKCACHE_SLOTS; i++) {
-		if (CacheSlots[i].Data) FreePool(CacheSlots[i].Data);
-		ZeroMem(&CacheSlots[i], sizeof(CacheSlots[i]));
+		DISKCACHE_SLOT *Slot = &CacheSlots[i];
+
+		if (Slot->Owner != Fs)
+			continue;
+		FreePool(Slot->Data);
+		ZeroMem(Slot, sizeof(*Slot));
 	}
+#else
+	(void)Fs;
 #endif
-	CacheHits = CacheMisses = CacheReads = CacheBypassed = 0;
 }
 
 VOID DiskCacheGetStats(grub_uint64_t *Hits, grub_uint64_t *Misses,
@@ -137,7 +127,7 @@ static UINTN AppendU64(CHAR16 *Buf, UINTN Pos, grub_uint64_t V) {
  * In a DISKCACHE_STATS build this is also called from the file-close path,
  * because a shell script cannot unload the driver (it wants a handle, not a
  * path). */
-VOID DiskCachePrintStats() {
+VOID DiskCachePrintStats(VOID) {
 	CHAR16 Buf[192];
 	UINTN P = 0;
 
@@ -156,124 +146,147 @@ VOID DiskCachePrintStats() {
 	PrintError(L"%s\n", Buf);
 }
 
-/* One ReadDisk/ReadDiskEx.  Offset and Size are absolute bytes. */
-static EFI_STATUS DiskRawRead(EFI_FS *Fs, UINT64 ByteOffset, UINTN Size, VOID *Buf) {
-	UINT32 MediaId = CacheMedia(Fs)->MediaId;
-
-	if (Fs->DiskIo2 != NULL) {
-		return Fs->DiskIo2->ReadDiskEx(Fs->DiskIo2, MediaId,
-			ByteOffset, &(Fs->DiskIo2Token), Size, Buf);
-	}
-	return Fs->DiskIo->ReadDisk(Fs->DiskIo, MediaId,
-		ByteOffset, (UINTN)Size, Buf);
-}
-
-/* Serve [InBlk, InBlk+Len) of one block, caching the whole block when we can. */
-#ifndef DISKCACHE_DISABLE
-static EFI_STATUS DiskCacheBlock(EFI_FS *Fs, UINT64 Block, UINTN InBlk, UINTN Len,
-                                 VOID *Dst, UINT64 MediaBytes) {
-	DISKCACHE_SLOT *Slot = &CacheSlots[CacheIndex(Block)];
-	EFI_BLOCK_IO_MEDIA *Media = CacheMedia(Fs);
-	UINT64 BlockBase = Block * DISKCACHE_BLOCK_SIZE;
+static EFI_STATUS DiskRawRead(EFI_FS *Fs, UINT32 MediaId, UINT64 ByteOffset,
+                              UINTN Size, VOID *Buf) {
 	EFI_STATUS Status;
 
-	if (Slot->Valid && Slot->Block == Block && Slot->MediaId == Media->MediaId &&
-	    Slot->BlockSize == Media->BlockSize && Slot->MediaBytes == MediaBytes) {
-		CopyMem(Dst, Slot->Data + InBlk, Len);
+	CacheReads++;
+	if (Fs->DiskIo2 != NULL) {
+		Status = Fs->DiskIo2->ReadDiskEx(Fs->DiskIo2, MediaId, ByteOffset,
+			&Fs->DiskIo2Token, Size, Buf);
+	} else {
+		Status = Fs->DiskIo->ReadDisk(Fs->DiskIo, MediaId, ByteOffset, Size, Buf);
+	}
+	if (Status == EFI_MEDIA_CHANGED || Status == EFI_NO_MEDIA)
+		DiskCacheDrop(Fs);
+	return Status;
+}
+
+#ifndef DISKCACHE_DISABLE
+static BOOLEAN CachePrepare(DISKCACHE_SLOT *Slot) {
+	if (Slot->Data == NULL)
+		Slot->Data = AllocatePool(DISKCACHE_BLOCK_SIZE);
+	return Slot->Data != NULL;
+}
+
+static VOID CachePublish(DISKCACHE_SLOT *Slot, EFI_FS *Fs, UINT64 Block,
+                         const DISKCACHE_MEDIA *Media) {
+	Slot->Block = Block;
+	Slot->Media = *Media;
+	Slot->Owner = Fs;
+}
+
+static EFI_STATUS CacheReadOne(EFI_FS *Fs, UINT64 Offset, UINTN Size, VOID *Buf,
+                               const DISKCACHE_MEDIA *Media) {
+	UINT64 Block = Offset / DISKCACHE_BLOCK_SIZE;
+	UINTN InBlock = (UINTN)(Offset % DISKCACHE_BLOCK_SIZE);
+	UINT64 Base = Offset - InBlock;
+	DISKCACHE_SLOT *Slot = CacheSlot(Fs, Block);
+	EFI_STATUS Status;
+
+	if (CacheHit(Slot, Fs, Block, Media)) {
 		CacheHits++;
+		CopyMem(Buf, Slot->Data + InBlock, Size);
 		return EFI_SUCCESS;
 	}
 
-	/* A block hanging off the end of the medium, or a medium of unknown size,
-	 * is served straight through: never widen a read. */
-	if (MediaBytes == 0 || BlockBase + DISKCACHE_BLOCK_SIZE > MediaBytes) {
-		CacheBypassed++;
-		CacheReads++;
-		return DiskRawRead(Fs, BlockBase + InBlk, Len, Dst);
-	}
-
-	/* Free whatever this slot held before reusing the buffer. */
-	if (Slot->Data != NULL && (!Slot->Valid || Slot->Block != Block ||
-	    Slot->MediaId != Media->MediaId || Slot->BlockSize != Media->BlockSize ||
-	    Slot->MediaBytes != MediaBytes)) {
-		FreePool(Slot->Data);
-		Slot->Data = NULL;
-	}
-	if (Slot->Data == NULL) {
-		Slot->Data = AllocateZeroPool(DISKCACHE_BLOCK_SIZE);
-		Slot->Valid = 0;
-		if (Slot->Data == NULL) {
-			/* Out of memory: pass through rather than fail. */
-			CacheBypassed++;
-			CacheReads++;
-			return DiskRawRead(Fs, BlockBase + InBlk, Len, Dst);
+	if (DISKCACHE_BLOCK_SIZE <= Media->Bytes - Base && CachePrepare(Slot)) {
+		CacheMisses++;
+		/* Keep the buffer attached to this volume if the fill fails. */
+		Slot->Owner = Fs;
+		Slot->Media.Bytes = 0;
+		Status = DiskRawRead(Fs, Media->Id, Base, DISKCACHE_BLOCK_SIZE, Slot->Data);
+		if (Status == EFI_SUCCESS) {
+			CachePublish(Slot, Fs, Block, Media);
+			CopyMem(Buf, Slot->Data + InBlock, Size);
+			return EFI_SUCCESS;
 		}
+		if (Status == EFI_MEDIA_CHANGED || Status == EFI_NO_MEDIA ||
+		    (InBlock == 0 && Size == DISKCACHE_BLOCK_SIZE))
+			return Status;
+		/* Read-ahead can hit a bad sector outside the caller's range. */
 	}
 
+	CacheBypassed++;
+	return DiskRawRead(Fs, Media->Id, Offset, Size, Buf);
+}
+
+static EFI_STATUS CacheReadMultiple(EFI_FS *Fs, UINT64 Offset, UINTN Size, UINT8 *Buf,
+                                    const DISKCACHE_MEDIA *Media) {
+	UINT64 End = Offset + Size;
+	UINT64 First = Offset / DISKCACHE_BLOCK_SIZE;
+	UINT64 Last = (End - 1) / DISKCACHE_BLOCK_SIZE;
+	UINT64 Block;
+	EFI_STATUS Status;
+
+	for (Block = First; Block <= Last; Block++) {
+		if (!CacheHit(CacheSlot(Fs, Block), Fs, Block, Media))
+			break;
+	}
+	if (Block > Last) {
+		CacheHits += Last - First + 1;
+		while (Size != 0) {
+			UINTN InBlock = (UINTN)(Offset % DISKCACHE_BLOCK_SIZE);
+			UINTN Len = DISKCACHE_BLOCK_SIZE - InBlock;
+			DISKCACHE_SLOT *Slot = CacheSlot(Fs, Offset / DISKCACHE_BLOCK_SIZE);
+
+			if (Len > Size)
+				Len = Size;
+			CopyMem(Buf, Slot->Data + InBlock, Len);
+			Buf += Len;
+			Offset += Len;
+			Size -= Len;
+		}
+		return EFI_SUCCESS;
+	}
+
+	/* One I/O on a miss. Seed the cache with complete blocks already read. */
 	CacheMisses++;
-	CacheReads++;
-	Status = DiskRawRead(Fs, BlockBase, DISKCACHE_BLOCK_SIZE, Slot->Data);
-	if (EFI_ERROR(Status)) {
-		/* Never publish a half-read block. */
-		FreePool(Slot->Data);
-		Slot->Data = NULL;
-		Slot->Valid = 0;
+	Status = DiskRawRead(Fs, Media->Id, Offset, Size, Buf);
+	if (Status != EFI_SUCCESS)
 		return Status;
+
+	if (Offset % DISKCACHE_BLOCK_SIZE != 0)
+		First++;
+	for (Block = First; Block < End / DISKCACHE_BLOCK_SIZE; Block++) {
+		DISKCACHE_SLOT *Slot = CacheSlot(Fs, Block);
+
+		if (!CachePrepare(Slot))
+			continue;
+		CopyMem(Slot->Data, Buf + (UINTN)(Block * DISKCACHE_BLOCK_SIZE - Offset),
+			DISKCACHE_BLOCK_SIZE);
+		CachePublish(Slot, Fs, Block, Media);
 	}
-
-	/* Publish only once the buffer is complete. */
-	Slot->Block = Block;
-	Slot->MediaId = Media->MediaId;
-	Slot->BlockSize = Media->BlockSize;
-	Slot->MediaBytes = MediaBytes;
-	Slot->Valid = 1;
-
-	CopyMem(Dst, Slot->Data + InBlk, Len);
 	return EFI_SUCCESS;
 }
 #endif
 
-/* Cached replacement for the body of grub_disk_read().
- * DISKCACHE_DISABLE builds a counting pass-through instead, so both variants
- * can report firmware reads for the same workload. */
 EFI_STATUS DiskCacheRead(EFI_FS *Fs, UINT64 ByteOffset, UINTN Size, VOID *Buf) {
-	if (Size == 0) return EFI_SUCCESS;
+	const EFI_BLOCK_IO_MEDIA *Media;
+
+	if (Size == 0)
+		return EFI_SUCCESS;
+	if (ByteOffset > ((UINT64)-1) - Size)
+		return EFI_INVALID_PARAMETER;
+
+	Media = (Fs->DiskIo2 != NULL && Fs->BlockIo2 != NULL) ?
+		Fs->BlockIo2->Media : Fs->BlockIo->Media;
 
 #ifdef DISKCACHE_DISABLE
-	CacheReads++;
-	return DiskRawRead(Fs, ByteOffset, Size, Buf);
+	return DiskRawRead(Fs, Media->MediaId, ByteOffset, Size, Buf);
 #else
-	UINT8 *Out = (UINT8 *) Buf;
-	UINT64 MediaBytes = CacheMediaBytes(Fs);
-
-	if (MediaBytes != 0 && ByteOffset + Size > MediaBytes) {
-		/* Past the end of the medium: let the firmware produce the error so
-		 * the behaviour matches the uncached path exactly. */
+	/* Let firmware detect media changes on drives with removable media. */
+	if (!Media->MediaPresent)
+		DiskCacheDrop(Fs);
+	DISKCACHE_MEDIA Key = { CacheMediaBytes(Media), Media->MediaId, Media->BlockSize };
+	if (Media->RemovableMedia || !Media->MediaPresent || Key.Bytes == 0 ||
+	    ByteOffset + Size > Key.Bytes || Size >= DISKCACHE_BULK_BYPASS) {
 		CacheBypassed++;
-		CacheReads++;
-		return DiskRawRead(Fs, ByteOffset, Size, Buf);
+		return DiskRawRead(Fs, Key.Id, ByteOffset, Size, Buf);
 	}
 
-	if (Size >= DISKCACHE_BULK_BYPASS) {
-		CacheBypassed++;
-		CacheReads++;
-		return DiskRawRead(Fs, ByteOffset, Size, Buf);
-	}
-
-	UINT64 Block = ByteOffset / DISKCACHE_BLOCK_SIZE;
-	UINT64 End = ByteOffset + Size;
-	while (ByteOffset < End) {
-		UINTN InBlk = (UINTN)(ByteOffset - Block * DISKCACHE_BLOCK_SIZE);
-		UINTN Len = DISKCACHE_BLOCK_SIZE - InBlk;
-		EFI_STATUS Status;
-		if (Len > End - ByteOffset) Len = (UINTN)(End - ByteOffset);
-		Status = DiskCacheBlock(Fs, Block, InBlk, Len, Out, MediaBytes);
-		if (EFI_ERROR(Status)) return Status;
-		Out += Len;
-		ByteOffset += Len;
-		Block++;
-	}
-
-	return EFI_SUCCESS;
-#endif /* DISKCACHE_DISABLE */
+	if (Size <= DISKCACHE_BLOCK_SIZE - ByteOffset % DISKCACHE_BLOCK_SIZE)
+		return CacheReadOne(Fs, ByteOffset, Size, Buf, &Key);
+	return CacheReadMultiple(Fs, ByteOffset, Size, Buf, &Key);
+#endif
 }

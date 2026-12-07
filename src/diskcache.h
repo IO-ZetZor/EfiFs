@@ -14,13 +14,11 @@
 
 struct _EFI_FS;
 
-/* Serve Size bytes at absolute ByteOffset on the medium, identically to
- * reading through to the firmware, only with fewer calls. */
+/* Read Size bytes at absolute ByteOffset on the volume. */
 EFI_STATUS DiskCacheRead(struct _EFI_FS *Fs, UINT64 ByteOffset, UINTN Size, VOID *Buf);
 
-/* Drop every cached block; called on mount and unmount, since firmware can
- * reuse a MediaId for a different medium. */
-VOID DiskCacheFlush(VOID);
+/* Drop this volume's cached blocks before its instance is freed. */
+VOID DiskCacheDrop(struct _EFI_FS *Fs);
 
 /* Print the counters on one line. */
 VOID DiskCachePrintStats(VOID);

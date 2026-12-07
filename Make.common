@@ -74,6 +74,10 @@ else ifeq ($(ARCH),aa64)
   GCC_ARCH      = aarch64
   CPU_ARCH      = arm64
   CRT0_ARCH     = aarch64
+  # The binary conversion uses GNU-EFI's built-in PE header.
+  CRT0_SUFFIX   = -local
+  LDS_SUFFIX    = _local
+  EFI_SECTIONS  = -j .rodata
   CROSS_COMPILE = $(GCC_ARCH)-linux-gnu-
   EP_PREFIX     =
   CFLAGS        = -fpic -fshort-wchar -Wno-pointer-to-int-cast
@@ -113,7 +117,7 @@ GNUEFI_LIB      = $(GNUEFI_LIBDIR)/libefi.a
 # If the compiler produces an elf binary, we need to fiddle with a PE crt0
 ifneq ($(CRT0_LIBS),)
   CRT0_DIR      = $(GNUEFI_DIR)/$(GNUEFI_ARCH)/gnuefi
-  LDFLAGS      += -L$(CRT0_DIR) -T $(GNUEFI_DIR)/gnuefi/elf_$(CRT0_ARCH)_efi.lds $(CRT0_DIR)/crt0-efi-$(CRT0_ARCH).o
+  LDFLAGS      += -L$(CRT0_DIR) -T $(GNUEFI_DIR)/gnuefi/elf_$(CRT0_ARCH)_efi$(LDS_SUFFIX).lds $(CRT0_DIR)/crt0-efi-$(CRT0_ARCH)$(CRT0_SUFFIX).o
   GNUEFI_LIBS  += gnuefi
 endif
 
@@ -207,7 +211,7 @@ ifeq ($(CRT0_LIBS),)
 else
 	$(HIDE)$(CC) $(LDFLAGS) $(OBJS) -o $(DRIVER).elf $(LIBS)
 	$(HIDE)$(OBJCOPY) -j .text -j .sdata -j .data -j .dynamic -j .dynsym -j .rel* \
-	                  -j .rela* -j .reloc -j .eh_frame -O binary $(DRIVER).elf $@
+	                  -j .rela* -j .reloc -j .eh_frame $(EFI_SECTIONS) -O binary $(DRIVER).elf $@
 	$(HIDE)rm -f $(DRIVER).elf
 endif
 	@chmod a-x $(DRIVER).efi

@@ -145,11 +145,10 @@ grub_disk_read(grub_disk_t disk, grub_disk_addr_t sector,
 	FS_ASSERT(FileSystem->DiskIo != NULL);
 	FS_ASSERT(FileSystem->BlockIo != NULL);
 
-	/* NB: We could get the actual blocksize through FileSystem->BlockIo->Media->BlockSize
-	 * but GRUB uses the fixed GRUB_DISK_SECTOR_SIZE, so we follow suit
-	 *
-	 * Cached; see src/diskcache.c.
-	 */
+	/* GRUB addresses the disk in 512-byte sectors, even on 4 KiB media. */
+	if (sector > ((UINT64)-1 - offset) / GRUB_DISK_SECTOR_SIZE)
+		return grub_error(GRUB_ERR_OUT_OF_RANGE, N_("Disk read address overflow"));
+
 	Status = DiskCacheRead(FileSystem, (UINT64)sector * GRUB_DISK_SECTOR_SIZE + offset,
 		(UINTN)size, buf);
 
@@ -250,9 +249,6 @@ GrubDeviceInit(EFI_FS *FileSystem)
 {
 	FS_ASSERT(FileSystem->DevicePath != NULL);
 
-	/* A MediaId can be reused for a different medium. */
-	DiskCacheFlush();
-
 	/* Insert this filesystem in our list */
 	InsertTailList(&FsListHead, (LIST_ENTRY *) FileSystem);
 
@@ -270,7 +266,7 @@ EFI_STATUS
 GrubDeviceExit(EFI_FS *FileSystem)
 {
 	DiskCachePrintStats();
-	DiskCacheFlush();
+	DiskCacheDrop(FileSystem);
 	grub_device_close((grub_device_t) FileSystem->GrubDevice);
 	RemoveEntryList((LIST_ENTRY *)FileSystem);
 
@@ -294,8 +290,8 @@ GrubCreateFile(EFI_GRUB_FILE **File, EFI_FS *FileSystem)
 
 	/* Initialize the attributes */
 	NewFile->FileSystem = FileSystem;
-	FS_ASSERT(FileSystem->RootFile != NULL);
-	CopyMem(&NewFile->EfiFile, &FileSystem->RootFile->EfiFile, sizeof(EFI_FILE));
+	if (FileSystem->RootFile != NULL)
+		CopyMem(&NewFile->EfiFile, &FileSystem->RootFile->EfiFile, sizeof(EFI_FILE));
 
 	f = (grub_file_t) NewFile->GrubFile;
 	f->device = (grub_device_t) FileSystem->GrubDevice;

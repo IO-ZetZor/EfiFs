@@ -79,15 +79,13 @@ static VOID
 FreeFsInstance(EFI_FS *Instance) {
 	if (Instance == NULL)
 		return;
-	if (Instance->RootFile != NULL)
-		FreePool(Instance->RootFile);
+	GrubDestroyFile(Instance->RootFile);
 	FreePool(Instance);
 }
 
 /*
- * To check if our driver has a chance to apply to the controllers sent during
- * the supported detection phase, try to open the child protocols it is meant
- * to consume (here EFI_DISK_IO) in exclusive access.
+ * Check whether the controller has a Disk I/O protocol this driver can
+ * open. Leave filesystem detection to Start().
  */
 static EFI_STATUS EFIAPI
 FSBindingSupported(EFI_DRIVER_BINDING_PROTOCOL *This,
@@ -95,16 +93,9 @@ FSBindingSupported(EFI_DRIVER_BINDING_PROTOCOL *This,
 		EFI_DEVICE_PATH_PROTOCOL *RemainingDevicePath)
 {
 	EFI_STATUS Status;
-	EFI_DISK_IO_PROTOCOL  *DiskIo;
-	EFI_DISK_IO2_PROTOCOL *DiskIo2;
+	EFI_DISK_IO_PROTOCOL *DiskIo;
 
-	/* Don't handle this unless we can get exclusive access to DiskIO through it */
-	Status = BS->OpenProtocol(ControllerHandle,
-			&gEfiDiskIo2ProtocolGuid, (VOID **) &DiskIo2,
-			This->DriverBindingHandle, ControllerHandle,
-			EFI_OPEN_PROTOCOL_BY_DRIVER);
-	if (EFI_ERROR(Status))
-		DiskIo2 = NULL;
+	/* Only test the required Disk I/O protocol. Start also tries Disk I/O 2. */
 	Status = BS->OpenProtocol(ControllerHandle,
 			&gEfiDiskIoProtocolGuid, (VOID **) &DiskIo,
 			This->DriverBindingHandle, ControllerHandle,
@@ -114,13 +105,6 @@ FSBindingSupported(EFI_DRIVER_BINDING_PROTOCOL *This,
 
 	PrintDebug(L"FSBindingSupported\n");
 
-	/*
-	 * The whole concept of BindingSupported is to hint at what we may
-	 * actually support, but not check if the target is valid or
-	 * initialize anything, so we must close all protocols we opened.
-	 */
-	BS->CloseProtocol(ControllerHandle, &gEfiDiskIo2ProtocolGuid,
-		This->DriverBindingHandle, ControllerHandle);
 	BS->CloseProtocol(ControllerHandle, &gEfiDiskIoProtocolGuid,
 			This->DriverBindingHandle, ControllerHandle);
 
@@ -142,13 +126,6 @@ FSBindingStart(EFI_DRIVER_BINDING_PROTOCOL *This,
 		Status = EFI_OUT_OF_RESOURCES;
 		PrintStatusError(Status, L"Could not allocate a new file system instance");
 		return Status;
-	}
-	/* Allocate the root file structure */
-	Instance->RootFile = AllocateZeroPool(sizeof(EFI_GRUB_FILE));
-	if (Instance->RootFile == NULL) {
-		Status = EFI_OUT_OF_RESOURCES;
-		PrintStatusError(Status, L"Could not allocate root file");
-		goto error;
 	}
 	Instance->FileIoInterface.Revision = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_REVISION;
 	Instance->FileIoInterface.OpenVolume = FileOpenVolume;

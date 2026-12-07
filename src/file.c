@@ -223,7 +223,6 @@ FileClose(EFI_FILE_HANDLE This)
 {
 #ifdef DISKCACHE_STATS
 	{
-		extern VOID DiskCachePrintStats(VOID);
 		static int Printed = 0;
 		if (!Printed) { Printed = 1; DiskCachePrintStats(); }
 	}
@@ -277,34 +276,34 @@ FileDelete(EFI_FILE_HANDLE This)
  * are interested in) multiple times. Maybe later we'll try to optimize this
  * by building a one-off chained list of entries that we can parse...
  */
+typedef struct {
+	EFI_FILE_INFO *Info;
+	INT64 Index;
+	EFI_STATUS Status;
+	const CHAR8 *Directory;
+	CHAR8 *Path;
+	UINTN PathCapacity;
+} DIR_READ;
+
 static INT32
 DirHook(const CHAR8 *name, const GRUB_DIRHOOK_INFO *DirInfo, VOID *Data)
 {
-	EFI_STATUS Status;
-	EFI_FILE_INFO *Info = (EFI_FILE_INFO *) Data;
-	INT64 *Index = (INT64 *) &Info->FileSize;
-	UINTN tmpLen;
-	CHAR8 *filename = (CHAR8 *) (UINTN) Info->PhysicalSize;
+	DIR_READ *Read = (DIR_READ *) Data;
+	EFI_FILE_INFO *Info = Read->Info;
+	UINTN NameBytes;
 	EFI_TIME Time = { 1970, 01, 01, 00, 00, 00, 0, 0, 0, 0, 0};
 
-	// Eliminate '.' or '..'
-	if ((name[0] ==  '.') && ((name[1] == 0) || ((name[1] == '.') && (name[2] == 0))))
+	/* Skip '.' and '..' and entries that precede the requested index. */
+	if ((name[0] == '.') && ((name[1] == 0) || ((name[1] == '.') && (name[2] == 0))))
+		return 0;
+	if (Read->Index-- != 0)
 		return 0;
 
-	/* Ignore any entry that doesn't match our index */
-	if ((*Index)-- != 0)
-		return 0;
-
-	strcpya(filename, name);
-
-	tmpLen = (UINTN)(Info->Size - SIZE_OF_EFI_FILE_INFO);
-	Status = Utf8ToUtf16NoAllocUpdateLen(filename, Info->FileName, &tmpLen);
-	Info->Size = SIZE_OF_EFI_FILE_INFO + tmpLen;
-	if (EFI_ERROR(Status)) {
-		if (Status != EFI_BUFFER_TOO_SMALL)
-			PrintStatusError(Status, L"Could not convert directory entry to UTF-8");
-		return (INT32) Status;
-	}
+	NameBytes = (UINTN)(Info->Size - SIZE_OF_EFI_FILE_INFO);
+	Read->Status = Utf8ToUtf16NoAllocUpdateLen((CHAR8 *)name, Info->FileName, &NameBytes);
+	Info->Size = SIZE_OF_EFI_FILE_INFO + NameBytes;
+	if (EFI_ERROR(Read->Status))
+		return 1;
 
 	if (DirInfo->MtimeSet)
 		GrubTimeToEfiTime(DirInfo->Mtime, &Time);
@@ -313,8 +312,33 @@ DirHook(const CHAR8 *name, const GRUB_DIRHOOK_INFO *DirInfo, VOID *Data)
 	CopyMem(&Info->ModificationTime, &Time, sizeof(Time));
 
 	Info->Attribute = EFI_FILE_READ_ONLY;
-	if (DirInfo->Dir)
+	if (DirInfo->Dir) {
 		Info->Attribute |= EFI_FILE_DIRECTORY;
+	} else {
+		/* Regular files need a full path to look up their size. */
+		UINTN DirLen = strlena(Read->Directory);
+		BOOLEAN Slash = DirLen == 0 || Read->Directory[DirLen - 1] != '/';
+		UINTN PrefixLen = DirLen + Slash;
+
+		NameBytes = strlena(name) + 1;
+		if (NameBytes > ((UINTN)-1) - PrefixLen) {
+			Read->Status = EFI_OUT_OF_RESOURCES;
+			return 1;
+		}
+		if (PrefixLen + NameBytes > Read->PathCapacity) {
+			CHAR8 *Path = AllocatePool(PrefixLen + NameBytes);
+
+			if (Path == NULL) {
+				Read->Status = EFI_OUT_OF_RESOURCES;
+				return 1;
+			}
+			Read->Path = Path;
+		}
+		CopyMem(Read->Path, (VOID *)Read->Directory, DirLen);
+		if (Slash)
+			Read->Path[DirLen] = '/';
+		CopyMem(Read->Path + PrefixLen, (VOID *)name, NameBytes);
+	}
 
 	return 1;
 }
@@ -332,78 +356,63 @@ FileReadDir(EFI_GRUB_FILE *File, UINTN *Len, VOID *Data)
 {
 	EFI_FILE_INFO *Info = (EFI_FILE_INFO *) Data;
 	EFI_STATUS Status;
-	/* We temporarily repurpose the FileSize as a *signed* entry index */
-	INT64 *Index = (INT64 *) &Info->FileSize;
-	/* And PhysicalSize as a pointer to our filename */
-	CHAR8 **basename = (CHAR8 **) &Info->PhysicalSize;
-	CHAR8 path[MAX_FILE_NAME_LEN];
-	EFI_GRUB_FILE *TmpFile = NULL;
-	INTN len;
+	CHAR8 Path[MAX_FILE_NAME_LEN];
+	DIR_READ Read = { Info, File->DirIndex, EFI_SUCCESS, File->path, Path, sizeof(Path) };
 
-	/* Unless we can fit our maximum size, forget it */
 	if (*Len < MINIMUM_INFO_LENGTH) {
 		*Len = MINIMUM_INFO_LENGTH;
 		return EFI_BUFFER_TOO_SMALL;
 	}
 
-	/* Populate our Info template */
-	ZeroMem(Data, *Len);
+	ZeroMem(Info, SIZE_OF_EFI_FILE_INFO);
 	Info->Size = *Len;
-	*Index = File->DirIndex;
-	strcpya(path, File->path);
-	len = strlena(path);
-	if (path[len-1] != '/')
-		path[len++] = '/';
-	*basename = &path[len];
 
-	/* Invoke GRUB's directory listing */
-	Status = GrubDir(File, File->path, DirHook, Data);
-	if (*Index >= 0) {
-		/* No more entries */
-		*Len = 0;
-		return EFI_SUCCESS;
-	}
-
+	Status = GrubDir(File, File->path, DirHook, &Read);
 	if (EFI_ERROR(Status)) {
 		PrintStatusError(Status, L"Directory listing failed");
-		return Status;
+		goto done;
+	}
+	if (Read.Index >= 0) {
+		*Len = 0;
+		goto done;
+	}
+	if (EFI_ERROR(Read.Status)) {
+		Status = Read.Status;
+		if (Status == EFI_BUFFER_TOO_SMALL)
+			*Len = (UINTN)Info->Size;
+		goto done;
 	}
 
-	/* Our Index/FileSize must be reset */
-	Info->FileSize = 0;
-	Info->PhysicalSize = 0;
-
-	/* For regular files, we still need to fill the size */
 	if (!(Info->Attribute & EFI_FILE_DIRECTORY)) {
-		/* Open the file and read its size */
+		EFI_GRUB_FILE *TmpFile;
+		EFI_STATUS OpenStatus;
+
 		Status = GrubCreateFile(&TmpFile, File->FileSystem);
 		if (EFI_ERROR(Status)) {
 			PrintStatusError(Status, L"Unable to create temporary file");
-			return Status;
+			goto done;
 		}
-		TmpFile->path = path;
+		TmpFile->path = Read.Path;
 
-		Status = GrubOpen(TmpFile);
-		if (EFI_ERROR(Status)) {
+		OpenStatus = GrubOpen(TmpFile);
+		if (EFI_ERROR(OpenStatus)) {
 			// TODO: EFI_NO_MAPPING is returned for links...
-			PrintStatusError(Status, L"Unable to obtain the size of '%s'", Info->FileName);
-			/* Non fatal error */
+			PrintStatusError(OpenStatus, L"Unable to obtain the size of '%s'", Info->FileName);
 		} else {
 			Info->FileSize = GrubGetFileSize(TmpFile);
-			Info->PhysicalSize = GrubGetFileSize(TmpFile);
+			Info->PhysicalSize = Info->FileSize;
 			GrubClose(TmpFile);
 		}
 		GrubDestroyFile(TmpFile);
 	}
 
-	*Len = (UINTN) Info->Size;
-	/* Advance to the next entry */
+	*Len = (UINTN)Info->Size;
 	File->DirIndex++;
 
-//	PrintInfo(L"  Entry[%d]: '%s' %s\n", File->DirIndex-1, Info->FileName,
-//			(Info->Attribute&EFI_FILE_DIRECTORY)?L"<DIR>":L"");
-
-	return EFI_SUCCESS;
+done:
+	if (Read.Path != Path)
+		FreePool(Read.Path);
+	return Status;
 }
 
 /**

@@ -27,6 +27,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\src\diskcache.c" />
     <ClCompile Include="..\src\driver.c" />
     <ClCompile Include="..\src\file.c" />
     <ClCompile Include="..\src\grub_file.c" />
